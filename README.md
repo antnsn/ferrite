@@ -4,6 +4,8 @@ A BitTorrent client written entirely in Rust: its own engine, a GPU-drawn
 desktop app, a headless daemon with a web interface, and a control API that
 AI agents can use.
 
+![The web interface, downloading](docs/images/web-main.png)
+
 Ferrite is young. It downloads and seeds real torrents today, but it does not
 yet have everything a mature client has; see [Status](#status).
 
@@ -32,6 +34,25 @@ All three share the same engine, the same `config.toml` and the same control API
 - Web interface with password sign-in
 - Control port and [MCP](https://modelcontextprotocol.io) server for scripts and AI agents
 
+## Screenshots
+
+The web interface, served by the daemon (here from the Docker image):
+
+| | |
+| --- | --- |
+| ![Torrent details and file selection](docs/images/web-details.png) | ![Settings](docs/images/web-settings.png) |
+
+<img src="docs/images/web-phone.png" alt="The web interface on a phone" width="260">
+
+The desktop app. These are rendered offscreen with sample data by
+`cargo run -p ferrite-render --example snapshot`, through the same code that
+draws the real window:
+
+| | |
+| --- | --- |
+| ![Main window, dark](docs/images/desktop-dark.png) | ![Main window, light](docs/images/desktop-light.png) |
+| ![Add dialog](docs/images/desktop-add-dialog.png) | ![Settings](docs/images/desktop-settings.png) |
+
 ## Docker
 
 ```sh
@@ -52,7 +73,8 @@ put a reverse proxy with TLS in front of it.
 
 ## Building
 
-Rust 1.87 or newer.
+Rust 1.87 or newer, and nothing else: no system libraries, no C toolchain
+beyond what Rust itself needs.
 
 ```sh
 cargo build --release                                      # everything (the desktop app needs Windows)
@@ -87,6 +109,8 @@ ferrite-cli ctl torrents.add source="magnet:?xt=urn:btih:..."
 ferrite-cli ctl settings.set key=speed.download_limit value=2048
 ```
 
+Every method is listed in [docs/API.md](docs/API.md).
+
 `ferrite-cli mcp` is an MCP server on stdio that forwards to the same port:
 
 ```sh
@@ -101,21 +125,19 @@ that would let them run programs or widen their own access.
 
 ## Status
 
+Wanted, in rough order: a macOS app, a Linux app, and then the protocol
+features below. [docs/SHELLS.md](docs/SHELLS.md) is the guide for the first two.
+
 Not there yet: protocol encryption, µTP, proxies, IP filtering, NAT-PMP,
 IPv6 DHT, a speed-limit schedule, categories and tags, RSS, per-torrent
 limits, and desktop apps for macOS and Linux.
 
-## Layout
+## Documentation
 
-```
-crates/bencode   bencode parser and encoder
-crates/engine    the BitTorrent engine (session, peers, DHT, trackers, storage)
-crates/config    config.toml: one table of fields drives file, UI and API
-crates/api       control methods, control port, MCP server, web interface
-crates/ui        desktop UI as pure state -> scene
-crates/render    wgpu renderer for scenes
-apps/            cli, daemon, windows
-```
+- [CONTRIBUTING.md](CONTRIBUTING.md): building, testing, and how to add a setting, an API method or a UI element
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): how the crates fit together
+- [docs/API.md](docs/API.md): the control API (control port, MCP, web)
+- [docs/SHELLS.md](docs/SHELLS.md): writing the desktop app for another OS
 
 ## License
 

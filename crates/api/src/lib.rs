@@ -379,6 +379,13 @@ pub fn call_as(ctrl: &Controller, method: &str, params: &Value, access: Access) 
             }
             Ok(json!({ "affected": hashes.len() }))
         }
+        "torrents.add_peer" => {
+            let hash = find_hash(&s.torrents(), str_param(params, "hash")?)?;
+            let addr: std::net::SocketAddr =
+                str_param(params, "peer")?.trim().parse().map_err(|_| "'peer' must be an address like 203.0.113.5:6881")?;
+            s.add_peer(&hash, addr).map_err(e)?;
+            Ok(json!({ "added": addr.to_string() }))
+        }
         "torrents.queue" => {
             let hash = find_hash(&s.torrents(), str_param(params, "hash")?)?;
             let to = match str_param(params, "to")? {
