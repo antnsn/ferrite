@@ -37,6 +37,9 @@ All three share the same engine, the same `config.toml` and the same control API
 - Web interface with password sign-in
 - Works with Sonarr, Radarr, Lidarr, Readarr and Prowlarr as a download client
   ([setup](docs/ARR.md))
+- Cross-seeding built in: seed what you have for the same release on other
+  trackers, found through Prowlarr or Jackett, verified before it starts
+  ([how](docs/CROSS-SEED.md))
 - Control port and [MCP](https://modelcontextprotocol.io) server for scripts and AI agents
 
 ## Screenshots
@@ -139,8 +142,8 @@ features below. [docs/SHELLS.md](docs/SHELLS.md) is the guide for the first two.
 
 Not there yet: protocol encryption, µTP, proxies, IP filtering, NAT-PMP,
 IPv6 DHT, a speed-limit schedule, RSS, and desktop apps for macOS and
-Linux. Categories, tags and per-torrent limits are in the web interface and
-the API, not yet in the desktop app.
+Linux. Categories, tags, per-torrent limits and cross-seeding are in the web
+interface and the API, not yet in the desktop app.
 
 ## Documentation
 
@@ -148,6 +151,7 @@ the API, not yet in the desktop app.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): how the crates fit together
 - [docs/API.md](docs/API.md): the control API (control port, MCP, web)
 - [docs/ARR.md](docs/ARR.md): using Ferrite with Sonarr, Radarr and the other *arr apps
+- [docs/CROSS-SEED.md](docs/CROSS-SEED.md): cross-seeding
 - [docs/DESIGN.md](docs/DESIGN.md): the design system every front end follows
 - [docs/SHELLS.md](docs/SHELLS.md): writing the desktop app for another OS
 

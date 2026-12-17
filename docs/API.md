@@ -83,6 +83,9 @@ characters.
 | `torrents.set_category` | `hash`, `hashes` or `all: true`; `category` ("" for none, created if new) | `{affected}` |
 | `torrents.set_tags` | `hash`, `hashes` or `all: true`; `add` and/or `remove` (lists of tags), `clear: true` to take all off first | `{affected}` |
 | `torrents.set_limits` | `hash`, `hashes` or `all: true`; any of `download_limit`, `upload_limit` (KiB/s, 0 = unlimited), `ratio_limit`, `seed_minutes` (a number, `"none"`, or `"default"`) | `{affected}` |
+| `torrents.cross_seed` | `hash` (a complete torrent) and the other `.torrent` as `source` (path) or `data_base64` | the new torrent: `{hash, name, mode, save_path}`; see [CROSS-SEED.md](CROSS-SEED.md) |
+| `torrents.find_cross_seeds` | `hash` (a complete torrent) | `{name, indexers, added, results}`; searches the configured indexers, may take a while |
+| `cross_seed.history` | none | results of the automatic searches |
 | `torrents.recheck` | `hash`, `hashes` or `all: true` | `{affected}`; the data is hashed again |
 | `torrents.set_location` | `hash`, `hashes` or `all: true`; `path` | `{affected, path}`; the files are moved in the background |
 | `tags.list` | none | array of tags |
@@ -110,6 +113,7 @@ A torrent looks like this:
   "upload_limit": 0,
   "share_limit_reached": false,
   "download_path": null,
+  "cross_seed_of": null,
   "error": null,
   "progress": 0.2401,
   "size_bytes": 316669490,

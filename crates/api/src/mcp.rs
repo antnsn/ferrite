@@ -37,7 +37,7 @@ fn target_schema() -> Value {
     })
 }
 
-const TOOLS: [Tool; 17] = [
+const TOOLS: [Tool; 19] = [
     Tool {
         name: "ferrite_status",
         method: "status",
@@ -196,6 +196,31 @@ const TOOLS: [Tool; 17] = [
                 "required": ["hashes", "path"]
             })
         },
+        read_only: false,
+        destructive: false,
+    },
+    Tool {
+        name: "cross_seed",
+        method: "torrents.cross_seed",
+        description: "Seed the data of a complete torrent for another torrent of the same release (for example from another tracker), without downloading anything. Give the hash of the torrent that is already complete and the path of the other .torrent file. The new torrent is checked against the data first and only starts if all of it verifies; otherwise it is removed again.",
+        schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "hash": { "type": "string", "description": "The complete torrent whose data is reused." },
+                    "source": { "type": "string", "description": "Path of the other .torrent file on this computer." }
+                },
+                "required": ["hash", "source"]
+            })
+        },
+        read_only: false,
+        destructive: false,
+    },
+    Tool {
+        name: "find_cross_seeds",
+        method: "torrents.find_cross_seeds",
+        description: "Search the indexers the user has configured (cross_seed.indexers) for other torrents of the same release as a complete torrent, and cross-seed the ones whose files match. Returns what was found, added and skipped. May take up to a minute.",
+        schema: || json!({ "type": "object", "properties": { "hash": { "type": "string" } }, "required": ["hash"] }),
         read_only: false,
         destructive: false,
     },

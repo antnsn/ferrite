@@ -486,9 +486,35 @@ async function showDetails() {
   const move = h('button', { class: 'btn', type: 'button', onclick: async () => {
     if (await act('torrents.set_location', { hash: t.hash, path: location.value.trim() })) { toast('Moving the files', true); refresh(); }
   } }, 'Move');
+  // Seeding the same data for another torrent of the release.
+  const done = t.size_bytes > 0 && t.completed_bytes === t.size_bytes && !t.download_path;
+  const source = t.cross_seed_of && state.torrents.find((x) => x.hash === t.cross_seed_of);
+  const pick = h('input', { type: 'file', accept: '.torrent,application/x-bittorrent', hidden: true });
+  pick.onchange = async () => {
+    if (!pick.files.length) return;
+    try {
+      const added = await rpc('torrents.cross_seed', { hash: t.hash, data_base64: await readBase64(pick.files[0]) });
+      toast('Checking ' + added.name + ' against the data', true);
+      refresh();
+    } catch (e) { toast(e.message); }
+    pick.value = '';
+  };
+  const find = h('button', { class: 'btn', type: 'button', onclick: async () => {
+    find.disabled = true;
+    find.textContent = 'Searching…';
+    const found = await act('torrents.find_cross_seeds', { hash: t.hash });
+    find.disabled = false;
+    find.textContent = 'Search the indexers';
+    if (found) { showCrossSeeds(found); refresh(); }
+  } }, 'Search the indexers');
+  const cross = done && !t.cross_seed_of ? h('div', { class: 'col' },
+    h('span', { class: 'caption' }, 'Cross-seed: seed these files for the same release on another tracker, without downloading them again.'),
+    h('div', { class: 'inline' }, find,
+      h('button', { class: 'btn', type: 'button', onclick: () => pick.click() }, 'Add its .torrent…'), pick)) : null;
   dialog(t.name, [
     h('dl', { class: 'kv' },
       row('Status', statusOf(t)[1]),
+      t.cross_seed_of ? row('Cross-seed of', source ? source.name : t.cross_seed_of) : [],
       t.download_path ? row('Downloading in', t.download_path) : [],
       row('Size', `${bytes(t.completed_bytes)} of ${bytes(t.size_bytes)}`),
       row('Uploaded', `${bytes(t.uploaded_bytes)} (ratio ${ratio(t) || '0.00'})`),
@@ -503,6 +529,7 @@ async function showDetails() {
       option('Stop at ratio', share(t.ratio_limit), 'Default', (v) => limits({ ratio_limit: shareValue(v) })),
       option('Stop after (minutes)', share(t.seed_minutes), 'Default', (v) => limits({ seed_minutes: shareValue(v) }))),
     h('div', { class: 'caption' }, 'Leave a seeding limit empty to follow the category and the settings, or write none to seed without it.'),
+    cross,
     chooser ? chooser.el : h('div', { class: 'dim' }, 'The file list is known once the metadata has been fetched.'),
   ], (close) => [
     h('button', { class: 'btn', type: 'button', onclick: close }, 'Close'),
@@ -513,6 +540,18 @@ async function showDetails() {
       if (await act('torrents.select_files', { hash: t.hash, skip: chooser.skipped() })) { close(); refresh(); }
     } }, 'Apply file selection') : null,
   ], true);
+}
+
+// What a search of the indexers came back with.
+function showCrossSeeds(found) {
+  const lines = found.results.map((r) => h('div', { class: 'set' },
+    h('div', { class: 'what' }, r.title || r.indexer,
+      h('small', {}, r.added ? 'Added; it starts once its data has been checked.' : (r.skipped || r.error) + (r.title ? ' · ' + r.indexer : ''))),
+    h('span', { class: 'st ' + (r.added ? 's-seeding' : r.error ? 's-error' : 's-paused') }, r.added ? 'Added' : r.error ? 'Failed' : 'Skipped')));
+  dialog('Cross-seeds of ' + found.name, [
+    h('div', {}, found.added ? `Added ${found.added} of ${found.results.length} found.` : 'Nothing new to add.'),
+    lines.length ? h('div', { class: 'settings' }, lines) : null,
+  ], (close) => [h('button', { class: 'btn primary', type: 'button', onclick: close }, 'Done')], true);
 }
 
 // Categories with their save paths and seeding rules, and the tags.
@@ -575,7 +614,7 @@ async function showLabels() {
 
 const SECTION_TITLES = {
   downloads: 'Downloads', connection: 'Connection', speed: 'Speed', bittorrent: 'BitTorrent',
-  agents: 'Agents & automation', web: 'Web interface',
+  agents: 'Agents & automation', cross_seed: 'Cross-seeding', web: 'Web interface',
 };
 
 async function showSettings() {

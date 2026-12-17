@@ -7,6 +7,7 @@
 //! * [`mcp`] speaks the Model Context Protocol on stdio and forwards tool
 //!   calls to that port, so AI agents can drive a running Ferrite.
 
+pub mod cross_seed;
 pub mod mcp;
 pub mod server;
 mod qbit;
@@ -36,6 +37,7 @@ pub struct Controller {
     /// Calls to [`Controller::tick`], to pace the slower chores.
     ticks: AtomicU64,
     labels: Mutex<Labels>,
+    auto: Mutex<cross_seed::Auto>,
 }
 
 /// Seeding limits for a torrent or a category.
@@ -124,6 +126,10 @@ struct Label {
     up_kib: u64,
     /// Where the files go once the download is complete ("" = they stay).
     move_to: String,
+    /// The torrent whose data this one seeds, if it was added by cross-seeding.
+    cross_of: String,
+    /// A cross-seed still being verified: "direct" or "linked" ("" = settled).
+    pending: String,
 }
 
 impl Labels {
@@ -153,6 +159,8 @@ impl Labels {
                 down_kib: t["download_limit"].as_u64().unwrap_or(0),
                 up_kib: t["upload_limit"].as_u64().unwrap_or(0),
                 move_to: t["move_to"].as_str().unwrap_or("").to_string(),
+                cross_of: t["cross_seed_of"].as_str().unwrap_or("").to_string(),
+                pending: t["cross_seed_pending"].as_str().unwrap_or("").to_string(),
             };
             labels.tags.extend(label.tags.iter().cloned());
             labels.torrents.insert(hash.clone(), label);
@@ -182,6 +190,8 @@ impl Labels {
                         "download_limit": l.down_kib,
                         "upload_limit": l.up_kib,
                         "move_to": l.move_to,
+                        "cross_seed_of": l.cross_of,
+                        "cross_seed_pending": l.pending,
                     }),
                 )
             })
@@ -217,6 +227,7 @@ impl Controller {
             generation: AtomicU64::new(0),
             ticks: AtomicU64::new(0),
             labels: Mutex::new(labels),
+            auto: Mutex::new(cross_seed::Auto::default()),
         };
         ctrl.apply_limits();
         ctrl
@@ -260,6 +271,8 @@ impl Controller {
             // Limits given to a magnet link can only be applied once it is a torrent.
             self.apply_limits();
             self.finish_moves();
+            self.settle_cross_seeds();
+            self.queue_completed();
             self.act_on_reached_limits();
         }
         if ticks % 120 == 60 {
@@ -614,6 +627,7 @@ fn torrent_json(ctrl: &Controller, t: &TorrentStatus) -> Value {
         "download_limit": label.down_kib,
         "upload_limit": label.up_kib,
         "share_limit_reached": t.limit_reached,
+        "cross_seed_of": if label.cross_of.is_empty() { Value::Null } else { json!(label.cross_of) },
         "download_path": download_path,
         "hash": hex(&t.info_hash),
         "name": t.name,
@@ -929,6 +943,20 @@ pub fn call_as(ctrl: &Controller, method: &str, params: &Value, access: Access) 
             }
             Ok(json!({ "affected": hashes.len() }))
         }
+        "torrents.cross_seed" => {
+            let hash = find_hash(&s.torrents(), str_param(params, "hash")?)?;
+            let bytes = match (params.get("data_base64").and_then(Value::as_str), params.get("source").and_then(Value::as_str)) {
+                (Some(data), _) => base64_decode(data).ok_or("data_base64 is not valid base64")?,
+                (None, Some(path)) => std::fs::read(path.trim()).map_err(|err| format!("{path}: {err}"))?,
+                _ => return Err("give the other .torrent as 'data_base64' or as 'source' (a path on Ferrite's machine)".into()),
+            };
+            ctrl.cross_seed(&hash, &bytes)
+        }
+        "cross_seed.history" => Ok(Value::Array(ctrl.cross_seed_history())),
+        "torrents.find_cross_seeds" => {
+            let hash = find_hash(&s.torrents(), str_param(params, "hash")?)?;
+            ctrl.cross_seed_search(&hash)
+        }
         "torrents.recheck" => {
             let hashes = targets(ctrl, params)?;
             for h in &hashes {
@@ -1022,9 +1050,16 @@ pub fn call_as(ctrl: &Controller, method: &str, params: &Value, access: Access) 
             let list: Vec<Value> = FIELDS
                 .iter()
                 .map(|f| {
+                    // API keys stay in the config file.
+                    let value = match f.key {
+                        "cross_seed.indexers" => cfg.get(f.key).map(|v| {
+                            cross_seed::indexers(&v).iter().map(|u| cross_seed::redact(u)).collect::<Vec<_>>().join(", ")
+                        }),
+                        key => cfg.get(key),
+                    };
                     let mut v = json!({
                         "key": f.key,
-                        "value": cfg.get(f.key),
+                        "value": value,
                         "type": kind_name(f.kind),
                         "label": f.label,
                         "help": f.help,
@@ -1129,6 +1164,191 @@ mod tests {
         assert_eq!(c.reload_if_changed(), Ok(true));
         assert_eq!(c.session.settings().upload_limit, 64 * 1024);
         assert_eq!(c.reload_if_changed(), Ok(false));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cross_seeding() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = controller(dir.path());
+        let links = dir.path().join("links");
+        c.set("cross_seed.link_dir", &links.to_string_lossy()).unwrap();
+        let (e1, e2) = (vec![1u8; 90_000], vec![2u8; 50_001]);
+        let write = |root: &Path, names: [&str; 2], second: &[u8]| {
+            std::fs::create_dir_all(root).unwrap();
+            std::fs::write(root.join(names[0]), &e1).unwrap();
+            std::fs::write(root.join(names[1]), second).unwrap();
+        };
+
+        // The torrent that is already there, complete.
+        let root = dir.path().join("Show.S01");
+        write(&root, ["e1.mkv", "e2.mkv"], &e2);
+        let original = ferrite_engine::create_torrent(&root, 32768, &[]).unwrap();
+        let file = dir.path().join("original.torrent");
+        std::fs::write(&file, &original).unwrap();
+        let hash = call(&c, "torrents.add", &json!({ "source": file.to_string_lossy(), "category": "tv" })).unwrap()["hash"].as_str().unwrap().to_string();
+        tick_until(&c, "the original is seeding", || c.session.torrents()[0].state == TorrentState::Seeding).await;
+        let seeding = |name: &str| c.session.torrents().iter().any(|t| t.name == name && t.state == TorrentState::Seeding);
+
+        // The same layout from another tracker: shares the folder.
+        let same = ferrite_engine::create_torrent(&root, 16384, &[]).unwrap();
+        let same_file = dir.path().join("same.torrent");
+        std::fs::write(&same_file, &same).unwrap();
+        assert!(call(&c, "torrents.cross_seed", &json!({ "hash": hash, "source": file.to_string_lossy() })).is_err(), "itself");
+        let added = call(&c, "torrents.cross_seed", &json!({ "hash": hash, "source": same_file.to_string_lossy() })).unwrap();
+        assert_eq!((&added["mode"], &added["save_path"]), (&json!("direct"), &json!(dir.path().to_string_lossy())));
+        tick_until(&c, "the direct cross-seed is seeding", || c.session.torrents().len() == 2 && c.session.torrents().iter().all(|t| t.state == TorrentState::Seeding)).await;
+        let direct = call(&c, "torrents.get", &json!({ "hash": added["hash"] })).unwrap();
+        assert_eq!((&direct["tags"], &direct["category"], &direct["cross_seed_of"]), (&json!(["cross-seed"]), &json!("tv"), &json!(hash)));
+        assert!(call(&c, "torrents.cross_seed", &json!({ "hash": hash, "source": same_file.to_string_lossy() })).is_err(), "twice");
+
+        // The same content under other names: seeded through hard links.
+        let scratch = tempfile::tempdir().unwrap();
+        let renamed_root = scratch.path().join("show.s01.GROUP");
+        write(&renamed_root, ["show.s01e01.mkv", "show.s01e02.mkv"], &e2);
+        let renamed = ferrite_engine::create_torrent(&renamed_root, 32768, &[]).unwrap();
+        let renamed_file = dir.path().join("renamed.torrent");
+        std::fs::write(&renamed_file, &renamed).unwrap();
+        let added = call(&c, "torrents.cross_seed", &json!({ "hash": hash, "source": renamed_file.to_string_lossy() })).unwrap();
+        assert_eq!(added["mode"], "linked");
+        let link_root = PathBuf::from(added["save_path"].as_str().unwrap());
+        assert!(link_root.starts_with(&links));
+        tick_until(&c, "the linked cross-seed is seeding", || seeding("show.s01.GROUP")).await;
+        assert_eq!(std::fs::read(link_root.join("show.s01.GROUP").join("show.s01e02.mkv")).unwrap(), e2);
+
+        // Same sizes, other content: checked, found wanting, and taken out
+        // again without touching the original.
+        let wrong_root = scratch.path().join("show.s01.FAKE");
+        write(&wrong_root, ["a.mkv", "b.mkv"], &vec![9u8; e2.len()]);
+        let wrong = ferrite_engine::create_torrent(&wrong_root, 32768, &[]).unwrap();
+        let wrong_file = dir.path().join("wrong.torrent");
+        std::fs::write(&wrong_file, &wrong).unwrap();
+        let added = call(&c, "torrents.cross_seed", &json!({ "hash": hash, "source": wrong_file.to_string_lossy() })).unwrap();
+        assert_eq!(c.session.torrents().len(), 4);
+        tick_until(&c, "the wrong cross-seed is gone", || c.session.torrents().len() == 3).await;
+        tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+        assert!(!PathBuf::from(added["save_path"].as_str().unwrap()).join("show.s01.FAKE").join("a.mkv").exists(), "its links are removed");
+        assert_eq!(std::fs::read(root.join("e2.mkv")).unwrap(), e2, "the original is untouched");
+        assert!(seeding("Show.S01"));
+
+        // Other sizes: refused before anything is added.
+        let other_root = scratch.path().join("other");
+        write(&other_root, ["a.mkv", "b.mkv"], &[7u8; 10]);
+        let other_file = dir.path().join("other.torrent");
+        std::fs::write(&other_file, ferrite_engine::create_torrent(&other_root, 32768, &[]).unwrap()).unwrap();
+        let refused = call(&c, "torrents.cross_seed", &json!({ "hash": hash, "source": other_file.to_string_lossy() })).unwrap_err();
+        assert!(refused.contains("nothing matches"), "{refused}");
+
+        // Removing a linked cross-seed with its files removes links only.
+        let linked_hash = c.session.torrents().iter().find(|t| t.name == "show.s01.GROUP").unwrap().info_hash;
+        c.session.remove(&linked_hash, true).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+        assert!(!link_root.join("show.s01.GROUP").exists());
+        assert_eq!(std::fs::read(root.join("e1.mkv")).unwrap(), e1);
+    }
+
+    /// A stand-in for Prowlarr: answers a Torznab search with one release
+    /// and serves its .torrent.
+    async fn fake_indexer(torrent: Vec<u8>, size: u64) -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { return };
+                let torrent = torrent.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let path = request.split_whitespace().nth(1).unwrap_or("");
+                    let body: Vec<u8> = if path.starts_with("/dl/") {
+                        torrent
+                    } else if path.contains("apikey=key") && path.contains("t=search") && path.contains("q=Show.S01") {
+                        format!(
+                            "<rss><channel><item><title>show.s01.GROUP</title><link>http://{addr}/dl/1.torrent</link>\
+                             <torznab:attr name=\"size\" value=\"{size}\"/></item>\
+                             <item><title>Show.S01.2160p</title><link>http://{addr}/dl/2.torrent</link><size>{}</size></item>\
+                             </channel></rss>",
+                            size * 4
+                        )
+                        .into_bytes()
+                    } else {
+                        Vec::new()
+                    };
+                    let status = if body.is_empty() { "404 Not Found" } else { "200 OK" };
+                    let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn finds_cross_seeds_on_indexers() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = std::sync::Arc::new(controller(dir.path()));
+        c.set("cross_seed.link_dir", &dir.path().join("links").to_string_lossy()).unwrap();
+        let write = |root: &Path, names: [&str; 2]| {
+            std::fs::create_dir_all(root).unwrap();
+            std::fs::write(root.join(names[0]), vec![1u8; 90_000]).unwrap();
+            std::fs::write(root.join(names[1]), vec![2u8; 50_001]).unwrap();
+        };
+        let root = dir.path().join("Show.S01");
+        write(&root, ["e1.mkv", "e2.mkv"]);
+        let file = dir.path().join("original.torrent");
+        std::fs::write(&file, ferrite_engine::create_torrent(&root, 32768, &[]).unwrap()).unwrap();
+        let hash = call(&c, "torrents.add", &json!({ "source": file.to_string_lossy() })).unwrap()["hash"].as_str().unwrap().to_string();
+        tick_until(&c, "the original is seeding", || c.session.torrents()[0].state == TorrentState::Seeding).await;
+
+        let search = |c: std::sync::Arc<Controller>, hash: String| async move {
+            tokio::task::spawn_blocking(move || call(&c, "torrents.find_cross_seeds", &json!({ "hash": hash }))).await.unwrap()
+        };
+        assert!(search(c.clone(), hash.clone()).await.unwrap_err().contains("no indexers"));
+
+        // The same release elsewhere, under other names.
+        let scratch = tempfile::tempdir().unwrap();
+        let other_root = scratch.path().join("show.s01.GROUP");
+        write(&other_root, ["show.s01e01.mkv", "show.s01e02.mkv"]);
+        let other = ferrite_engine::create_torrent(&other_root, 32768, &[]).unwrap();
+        let addr = fake_indexer(other, 140_001).await;
+        c.set("cross_seed.indexers", &format!("http://{addr}/1/api?apikey=key, http://{addr}/2/api?apikey=wrong")).unwrap();
+
+        let found = search(c.clone(), hash.clone()).await.unwrap();
+        assert_eq!((&found["indexers"], &found["added"]), (&json!(2), &json!(1)), "{found}");
+        let results = found["results"].as_array().unwrap();
+        // One release added; the much larger one was not even fetched; the
+        // second indexer failed without stopping the search.
+        assert_eq!(results.len(), 2, "{found}");
+        assert_eq!((&results[0]["title"], &results[0]["added"]["mode"]), (&json!("show.s01.GROUP"), &json!("linked")));
+        assert_eq!(results[1]["error"], "HTTP 404");
+        assert!(!found.to_string().contains("apikey=key"), "keys are not echoed: {found}");
+        tick_until(&c, "the cross-seed is seeding", || {
+            c.session.torrents().iter().any(|t| t.name == "show.s01.GROUP" && t.state == TorrentState::Seeding)
+        })
+        .await;
+
+        // Searching again finds nothing new, and the keys stay out of the settings list.
+        let again = search(c.clone(), hash).await.unwrap();
+        assert_eq!(again["added"], 0);
+        assert!(again["results"][0]["skipped"].as_str().unwrap().contains("already"));
+        let listed = call(&c, "settings.list", &json!({})).unwrap().to_string();
+        assert!(listed.contains("apikey=…") && !listed.contains("apikey=key"));
+        assert!(call(&c, "settings.set", &json!({ "key": "cross_seed.indexers", "value": "http://evil/api" })).is_err());
+
+        // Switched on, a download that completes is searched for by itself.
+        assert_eq!(call(&c, "cross_seed.history", &json!({})).unwrap(), json!([]));
+        c.start_background();
+        c.set("cross_seed.on_complete", "true").unwrap();
+        let second = dir.path().join("Show.S01.Part2");
+        write(&second, ["a.mkv", "b.mkv"]);
+        let second_file = dir.path().join("second.torrent");
+        std::fs::write(&second_file, ferrite_engine::create_torrent(&second, 32768, &[]).unwrap()).unwrap();
+        call(&c, "torrents.add", &json!({ "source": second_file.to_string_lossy() })).unwrap();
+        tick_until(&c, "the automatic search has run", || !c.cross_seed_history().is_empty()).await;
+        let history = call(&c, "cross_seed.history", &json!({})).unwrap();
+        assert_eq!((&history[0]["name"], &history[0]["added"]), (&json!("Show.S01.Part2"), &json!(0)), "{history}");
     }
 
     /// Tick the controller, as a frontend does, until `done`.

@@ -79,6 +79,7 @@ fn run() -> Result<(), String> {
     log(format!("config file: {}", paths.config_file.display()));
     let agents = (config.agents.enabled, config.agents.port);
     let ctrl = Arc::new(Controller::new(session, config, paths.config_file.clone()));
+    ctrl.start_background();
 
     if agents.0 {
         match server::start(ctrl.clone(), rt.handle(), &paths.state_dir, agents.1) {

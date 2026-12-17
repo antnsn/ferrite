@@ -364,6 +364,7 @@ dependencies = [
  "ferrite-config",
  "ferrite-engine",
  "getrandom 0.2.17",
+ "reqwest",
  "serde_json",
  "tempfile",
  "tokio",

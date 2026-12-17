@@ -313,6 +313,7 @@ pub fn run() {
     let agents = config.agents.clone();
     let interface = config.interface.clone();
     let ctrl = Arc::new(Controller::new(session, config, paths.config_file.clone()));
+    ctrl.start_background();
     let control_error = agents
         .enabled
         .then(|| server::start(ctrl.clone(), rt.handle(), &paths.state_dir, agents.port).err())

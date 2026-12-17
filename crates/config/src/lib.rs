@@ -21,7 +21,25 @@ pub struct Config {
     pub bittorrent: BitTorrent,
     pub interface: Interface,
     pub agents: Agents,
+    pub cross_seed: CrossSeed,
     pub web: Web,
+}
+
+/// Seeding existing data for other torrents of the same release.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct CrossSeed {
+    pub link_dir: PathBuf,
+    /// Torznab URLs with their API keys, separated by commas.
+    pub indexers: String,
+    /// Search the indexers whenever a download completes.
+    pub on_complete: bool,
+}
+
+impl Default for CrossSeed {
+    fn default() -> Self {
+        CrossSeed { link_dir: Paths::detect().default_download_dir.join("cross-seed"), indexers: String::new(), on_complete: false }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -240,13 +258,14 @@ impl Field {
 }
 
 /// Sections in display order: (id in the file, title).
-pub const SECTIONS: [(&str, &str); 7] = [
+pub const SECTIONS: [(&str, &str); 8] = [
     ("downloads", "Downloads"),
     ("connection", "Connection"),
     ("speed", "Speed"),
     ("bittorrent", "BitTorrent"),
     ("interface", "Interface"),
     ("agents", "Agents & automation"),
+    ("cross_seed", "Cross-seeding"),
     ("web", "Web interface"),
 ];
 
@@ -291,6 +310,9 @@ pub const FIELDS: &[Field] = &[
     Field { key: "agents.enabled", label: "Remote control", help: "Let the Ferrite CLI and AI agents (MCP) control this app. Local connections only, protected by a token.", kind: Kind::Bool, restart: true, user_only: false },
     Field { key: "agents.port", label: "Remote control port", help: "Loopback TCP port the control interface listens on.", kind: Kind::Int { min: 1, max: 65535, unit: "", zero: None }, restart: true, user_only: false },
     Field { key: "agents.allow_delete_files", label: "Agents may delete files", help: "Allow remote-control clients to delete downloaded data when removing a torrent.", kind: Kind::Bool, restart: false, user_only: true },
+    Field { key: "cross_seed.link_dir", label: "Folder for links", help: "When a cross-seeded torrent names its files differently, hard links to the existing files are made here. Must be on the same volume as the data.", kind: Kind::Path, restart: false, user_only: false },
+    Field { key: "cross_seed.indexers", label: "Indexers", help: "Torznab URLs to search for the same release on other trackers, separated by commas. In Prowlarr: the indexer's Torznab feed with its API key, e.g. http://prowlarr:9696/1/api?apikey=...", kind: Kind::Text, restart: false, user_only: true },
+    Field { key: "cross_seed.on_complete", label: "Search when a download completes", help: "Look for the same release on the indexers and seed it there too. Every match is verified against your data before it starts.", kind: Kind::Bool, restart: false, user_only: false },
     Field { key: "web.enabled", label: "Web interface", help: "Control Ferrite from a browser; needs a password. The headless daemon always serves it.", kind: Kind::Bool, restart: true, user_only: true },
     Field { key: "web.bind", label: "Listen address", help: "127.0.0.1 for this computer only, 0.0.0.0 for the whole network.", kind: Kind::Text, restart: true, user_only: true },
     Field { key: "web.port", label: "Web port", help: "Port of the web interface.", kind: Kind::Int { min: 1, max: 65535, unit: "", zero: None }, restart: true, user_only: true },
