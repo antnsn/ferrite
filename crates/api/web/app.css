@@ -1,15 +1,16 @@
 :root {
-  --bg: #111316; --panel: #181b20; --raised: #20242b; --line: #2a2f37;
-  --text: #e8eaed; --dim: #8b929c; --accent: #f26b3a; --accent-text: #fff;
-  --blue: #4c9bf5; --green: #3fb97a; --amber: #e0a73a; --red: #ef5b5b;
-  --sel: rgba(242, 107, 58, .16); --hover: rgba(255, 255, 255, .04);
+  /* The tokens of docs/DESIGN.md; keep them equal to Theme in crates/ui. */
+  --bg: #17181c; --panel: #1e2026; --raised: #262830; --line: #2c2e35;
+  --text: #e8e9ed; --dim: #9296a3; --accent: #f0683a; --accent-text: #fff;
+  --blue: #4c9aff; --green: #3fb970; --amber: #e0a53a; --red: #f2555a;
+  --sel: rgba(240, 104, 58, .17); --hover: rgba(255, 255, 255, .05);
   --radius: 8px;
 }
 @media (prefers-color-scheme: light) {
   :root {
-    --bg: #f4f5f7; --panel: #fff; --raised: #f0f1f4; --line: #dfe2e7;
-    --text: #1b1e23; --dim: #6a717c; --sel: rgba(242, 107, 58, .14); --hover: rgba(0, 0, 0, .04);
-    --blue: #2f7fe0; --green: #23965c; --amber: #b98215; --red: #d64040;
+    --bg: #fff; --panel: #f4f5f7; --raised: #eceef1; --line: #e3e5e9;
+    --text: #1b1c20; --dim: #6a6e7a; --accent: #e2551f; --sel: rgba(226, 85, 31, .13); --hover: rgba(0, 0, 0, .04);
+    --blue: #1f6feb; --green: #1a9a50; --amber: #b57b10; --red: #d63a40;
   }
 }
 * { box-sizing: border-box; }
@@ -66,7 +67,7 @@ header {
 .chip b { font-weight: 600; font-variant-numeric: tabular-nums; }
 
 /* table */
-.list { flex: 1; overflow: auto; margin: 6px 14px 0; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); }
+.list { flex: 1; overflow: auto; margin: 6px 14px 0; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg); }
 table { width: 100%; border-collapse: collapse; }
 th {
   position: sticky; top: 0; z-index: 1; background: var(--panel); text-align: left; font-weight: 600; font-size: 12px;
@@ -182,3 +183,7 @@ dialog h3 { margin: 6px 0 0; font-size: 13px; }
 .s-moving::before, .s-moving i { background: var(--amber); }
 @media (max-width: 1300px) { .c-tags { display: none; } }
 @media (max-width: 640px) { .quad { grid-template-columns: 1fr 1fr; } .labels { grid-template-columns: 1fr 1fr; } .field.pick { max-width: 130px; } }
+/* Motion: short, only on state changes, and off when the system asks. */
+.btn, .chip, .field, .tag button { transition: border-color .12s ease-out, background-color .12s ease-out, color .12s ease-out; }
+.bar i { transition: width .4s linear; }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }

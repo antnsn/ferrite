@@ -87,6 +87,9 @@ page as HTML.
 
 **Port the desktop app to another OS.** [docs/SHELLS.md](docs/SHELLS.md).
 
+**Change anything a user sees.** Read [docs/DESIGN.md](docs/DESIGN.md)
+first; the web interface and the desktop apps share one design.
+
 ## Code style
 
 - Comments say why, not what. Public items get a doc comment.

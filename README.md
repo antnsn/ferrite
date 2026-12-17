@@ -148,6 +148,7 @@ the API, not yet in the desktop app.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): how the crates fit together
 - [docs/API.md](docs/API.md): the control API (control port, MCP, web)
 - [docs/ARR.md](docs/ARR.md): using Ferrite with Sonarr, Radarr and the other *arr apps
+- [docs/DESIGN.md](docs/DESIGN.md): the design system every front end follows
 - [docs/SHELLS.md](docs/SHELLS.md): writing the desktop app for another OS
 
 ## License

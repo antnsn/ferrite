@@ -7,7 +7,8 @@ clipboard, autostart) and `icon.rs`. A macOS or Linux shell goes in
 `apps/macos` or `apps/linux`, as its own workspace member producing a binary
 named `ferrite`.
 
-Read [ARCHITECTURE.md](ARCHITECTURE.md) first. The short version: the shell
+Read [ARCHITECTURE.md](ARCHITECTURE.md) first. What the result should look and
+behave like is in [DESIGN.md](DESIGN.md). The short version: the shell
 owns a window and an event loop; `ferrite_ui::View` owns all UI state;
 `ferrite_render::Canvas` draws what the view describes.
 
