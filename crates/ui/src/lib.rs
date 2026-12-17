@@ -1,0 +1,103 @@
+//! Toolkit-independent presentation logic shared by every native frontend:
+//! which columns the torrent list has and how each cell is worded. The
+//! per-OS apps only host the GPU surface and provide native chrome.
+
+pub mod dialog;
+pub mod scene;
+pub mod settings;
+pub mod view;
+
+use std::time::Duration;
+
+use ferrite_engine::{TorrentState, TorrentStatus};
+
+pub const APP_NAME: &str = "Ferrite";
+
+pub fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut v = bytes as f64;
+    let mut unit = 0;
+    while v >= 1024.0 && unit < UNITS.len() - 1 {
+        v /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 { format!("{bytes} B") } else { format!("{v:.1} {}", UNITS[unit]) }
+}
+
+pub fn format_rate(bytes_per_sec: u64) -> String {
+    if bytes_per_sec == 0 { String::new() } else { format!("{}/s", format_size(bytes_per_sec)) }
+}
+
+pub fn format_eta(eta: Option<Duration>) -> String {
+    let Some(eta) = eta else { return String::new() };
+    let s = eta.as_secs();
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m {}s", s / 60, s % 60),
+        3600..86400 => format!("{}h {}m", s / 3600, s % 3600 / 60),
+        _ if s < 100 * 86400 => format!("{}d {}h", s / 86400, s % 86400 / 3600),
+        _ => "∞".to_string(),
+    }
+}
+
+pub fn format_state(t: &TorrentStatus) -> String {
+    match t.state {
+        TorrentState::Metadata => "Fetching metadata".into(),
+        TorrentState::Checking => "Checking".into(),
+        TorrentState::Downloading if t.down_rate == 0 => "Stalled".into(),
+        TorrentState::Downloading => "Downloading".into(),
+        TorrentState::Seeding => "Seeding".into(),
+        TorrentState::Queued => "Queued".into(),
+        TorrentState::Paused if t.completed == t.total_size => "Completed".into(),
+        TorrentState::Paused => "Paused".into(),
+        TorrentState::Error => match &t.error {
+            Some(e) => format!("Error: {e}"),
+            None => "Error".into(),
+        },
+    }
+}
+
+/// The text of one torrent's row, one string per table column.
+pub fn row_cells(t: &TorrentStatus) -> [String; 9] {
+    [
+        t.name.clone(),
+        if t.total_size == 0 { String::new() } else { format_size(t.total_size) },
+        format!("{:.1}%", (t.progress * 1000.0).floor() / 10.0),
+        format_state(t),
+        t.seeds.to_string(),
+        (t.peers - t.seeds).to_string(),
+        format_rate(t.down_rate),
+        format_rate(t.up_rate),
+        format_eta(t.eta),
+    ]
+}
+
+/// One-line summary for a status bar.
+pub fn status_line(torrents: &[TorrentStatus], listen_port: u16) -> String {
+    let down: u64 = torrents.iter().map(|t| t.down_rate).sum();
+    let up: u64 = torrents.iter().map(|t| t.up_rate).sum();
+    format!(
+        "{} torrents    ↓ {}/s    ↑ {}/s    Port {}",
+        torrents.len(),
+        format_size(down),
+        format_size(up),
+        listen_port
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formatting() {
+        assert_eq!(format_size(0), "0 B");
+        assert_eq!(format_size(1023), "1023 B");
+        assert_eq!(format_size(1536), "1.5 KiB");
+        assert_eq!(format_size(3 * 1024 * 1024 * 1024), "3.0 GiB");
+        assert_eq!(format_rate(0), "");
+        assert_eq!(format_eta(Some(Duration::from_secs(59))), "59s");
+        assert_eq!(format_eta(Some(Duration::from_secs(3725))), "1h 2m");
+        assert_eq!(format_eta(None), "");
+    }
+}

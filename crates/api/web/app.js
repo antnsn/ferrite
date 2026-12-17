@@ -1,0 +1,494 @@
+// Ferrite web interface. No framework, no build step: this file is the app.
+// Everything from the server is put into the page as text, never as HTML.
+'use strict';
+
+const $app = document.getElementById('app');
+const state = {
+  torrents: [], status: null, selected: new Set(), anchor: null,
+  filter: 'all', search: '', sort: { key: 'queue', dir: 1 }, timer: null, rows: new Map(),
+};
+
+// ---------- helpers ----------
+
+function h(tag, props, ...children) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (k === 'class') el.className = v;
+    else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (v === true) el.setAttribute(k, '');
+    else if (v !== false && v != null) el.setAttribute(k, v);
+  }
+  for (const c of children.flat()) if (c != null && c !== false) el.append(c);
+  return el;
+}
+
+function bytes(n) {
+  if (!n) return '0 B';
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  const i = Math.min(units.length - 1, Math.floor(Math.log2(n) / 10));
+  const v = n / 2 ** (10 * i);
+  return (i === 0 ? v : v.toFixed(v >= 100 ? 0 : v >= 10 ? 1 : 2)) + ' ' + units[i];
+}
+const rate = (n) => (n ? bytes(n) + '/s' : '');
+function eta(s) {
+  if (s == null) return '';
+  if (s >= 8640000) return '∞';
+  const d = Math.floor(s / 86400), hh = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
+  return d ? `${d}d ${hh}h` : hh ? `${hh}h ${m}m` : m ? `${m}m ${s % 60}s` : `${s}s`;
+}
+const ratio = (t) => (t.size_bytes ? (t.uploaded_bytes / t.size_bytes).toFixed(2) : '');
+
+// What the user sees, which is a little finer than the engine's states.
+function statusOf(t) {
+  const done = t.size_bytes > 0 && t.completed_bytes === t.size_bytes;
+  if (t.state === 'paused' && done) return ['completed', 'Completed'];
+  if (t.state === 'downloading' && !t.download_rate) return ['stalled', 'Stalled'];
+  const names = {
+    fetching_metadata: 'Fetching metadata', checking: 'Checking', downloading: 'Downloading',
+    seeding: 'Seeding', queued: 'Queued', paused: 'Paused', error: t.error || 'Error',
+  };
+  return [t.state, names[t.state] || t.state];
+}
+
+function toast(message, ok) {
+  const el = h('div', { class: 'toast' + (ok ? ' ok' : '') }, message);
+  document.getElementById('toasts').append(el);
+  setTimeout(() => el.remove(), ok ? 2500 : 6000);
+}
+
+async function rpc(method, params) {
+  const res = await fetch('/api/rpc', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ method, params: params || {} }),
+  });
+  if (res.status === 401) { showLogin(); throw new Error('Signed out'); }
+  const body = await res.json();
+  if (!body.ok) throw new Error(body.error);
+  return body.result;
+}
+// For user actions: report failures instead of throwing.
+async function act(method, params) {
+  try { return await rpc(method, params); } catch (e) { toast(e.message); return null; }
+}
+
+function dialog(title, content, buttons, wide) {
+  const dlg = h('dialog', { class: wide ? 'wide' : '' });
+  const close = () => { dlg.close(); dlg.remove(); };
+  const actions = h('div', { class: 'actions' }, buttons(close));
+  const form = h('form', { method: 'dialog', onsubmit: (e) => e.preventDefault() },
+    h('h2', {}, title), h('div', { class: 'content' }, content), actions);
+  dlg.append(form);
+  dlg.addEventListener('cancel', () => setTimeout(() => dlg.remove()));
+  document.body.append(dlg);
+  dlg.showModal();
+  return dlg;
+}
+
+// ---------- sign in ----------
+
+function showLogin() {
+  clearInterval(state.timer);
+  state.timer = null;
+  document.querySelectorAll('dialog').forEach((d) => d.remove());
+  const err = h('div', { class: 'err' });
+  const pw = h('input', { class: 'field', type: 'password', placeholder: 'Password', autocomplete: 'current-password', 'aria-label': 'Password' });
+  const go = h('button', { class: 'btn primary', type: 'submit' }, 'Sign in');
+  const form = h('form', { class: 'login', onsubmit: async (e) => {
+    e.preventDefault();
+    go.disabled = true;
+    err.textContent = '';
+    try {
+      const res = await fetch('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: pw.value }) });
+      if (res.ok) return showMain();
+      err.textContent = res.status === 401 ? 'Wrong password.' : 'Could not sign in.';
+    } catch { err.textContent = 'Ferrite is not reachable.'; }
+    go.disabled = false;
+    pw.select();
+  } }, h('img', { src: '/logo.svg', alt: '' }), h('h1', {}, 'Ferrite'), pw, go, err);
+  $app.replaceChildren(form);
+  pw.focus();
+}
+
+// ---------- main view ----------
+
+const COLUMNS = [
+  { key: 'queue', label: '#', cls: 'c-queue r', get: (t) => t.queue },
+  { key: 'name', label: 'Name', cls: 'c-name', get: (t) => t.name.toLowerCase() },
+  { key: 'size', label: 'Size', cls: 'c-size r', get: (t) => t.size_bytes },
+  { key: 'progress', label: 'Progress', cls: 'c-progress', get: (t) => t.progress },
+  { key: 'status', label: 'Status', cls: 'c-status', get: (t) => statusOf(t)[1] },
+  { key: 'down', label: 'Down', cls: 'c-down r', get: (t) => t.download_rate },
+  { key: 'up', label: 'Up', cls: 'c-up r', get: (t) => t.upload_rate },
+  { key: 'peers', label: 'Peers', cls: 'c-peers r', get: (t) => t.peers },
+  { key: 'eta', label: 'ETA', cls: 'c-eta r', get: (t) => (t.eta_seconds == null ? Infinity : t.eta_seconds) },
+  { key: 'ratio', label: 'Ratio', cls: 'c-ratio r', get: (t) => (t.size_bytes ? t.uploaded_bytes / t.size_bytes : 0) },
+];
+const FILTERS = [
+  ['all', 'All', () => true],
+  ['downloading', 'Downloading', (t) => ['downloading', 'fetching_metadata', 'checking'].includes(t.state)],
+  ['seeding', 'Seeding', (t) => t.state === 'seeding'],
+  ['queued', 'Queued', (t) => t.state === 'queued'],
+  ['paused', 'Paused', (t) => t.state === 'paused'],
+  ['error', 'Error', (t) => t.state === 'error'],
+];
+
+let ui = {};
+
+function showMain() {
+  const tool = (icon, label, onclick, extra) =>
+    h('button', { class: 'btn ' + (extra || ''), type: 'button', title: label, onclick }, icon, h('span', { class: 'label' }, label));
+  ui = {
+    resume: tool('▶', 'Resume', () => onSelected('torrents.resume')),
+    pause: tool('⏸', 'Pause', () => onSelected('torrents.pause')),
+    files: tool('☰', 'Details', () => showDetails()),
+    top: tool('⤒', 'Top', () => moveSelected('top'), 'ghost'),
+    bottom: tool('⤓', 'Bottom', () => moveSelected('bottom'), 'ghost'),
+    remove: tool('✕', 'Remove', () => showRemove(), 'danger'),
+    filters: h('div', { class: 'filters' }),
+    head: h('tr'),
+    body: h('tbody'),
+    empty: h('div', { class: 'empty' }),
+    foot: h('footer'),
+  };
+  const search = h('input', { id: 'search', class: 'field', type: 'search', placeholder: 'Filter by name', 'aria-label': 'Filter by name',
+    oninput: (e) => { state.search = e.target.value.toLowerCase(); render(); } });
+  const header = h('header', {},
+    h('div', { class: 'brand' }, h('img', { src: '/logo.svg', alt: '' }), h('span', {}, 'Ferrite')),
+    tool('＋', 'Add', () => showAdd(), 'primary'),
+    h('div', { class: 'sep' }), ui.resume, ui.pause, ui.files, ui.top, ui.bottom, ui.remove,
+    h('div', { class: 'spacer' }), search,
+    tool('⚙', 'Settings', () => showSettings(), 'ghost'),
+    tool('⎋', 'Sign out', async () => { await fetch('/api/logout', { method: 'POST' }); showLogin(); }, 'ghost'));
+  const table = h('table', {}, h('thead', {}, ui.head), ui.body);
+  const list = h('div', { class: 'list', onclick: (e) => { if (e.target === list || e.target === ui.empty) select(null); } }, table, ui.empty);
+  $app.replaceChildren(header, ui.filters, list, ui.foot);
+  state.rows.clear();
+
+  // Dropping .torrent files anywhere opens the add dialog with them.
+  $app.ondragover = (e) => e.preventDefault();
+  $app.ondrop = (e) => { e.preventDefault(); if (e.dataTransfer.files.length) showAdd([...e.dataTransfer.files]); };
+
+  refresh();
+  clearInterval(state.timer);
+  state.timer = setInterval(refresh, 1000);
+}
+
+async function refresh() {
+  if (document.hidden) return;
+  try {
+    const [torrents, status] = await Promise.all([rpc('torrents.list'), rpc('status')]);
+    torrents.forEach((t, i) => { t.queue = i + 1; });
+    state.torrents = torrents;
+    state.status = status;
+    const known = new Set(torrents.map((t) => t.hash));
+    for (const hash of state.selected) if (!known.has(hash)) state.selected.delete(hash);
+    render();
+  } catch (e) {
+    if (e.message !== 'Signed out') ui.foot.replaceChildren('Lost contact with Ferrite. Retrying…');
+  }
+}
+
+function visible() {
+  const pass = FILTERS.find((f) => f[0] === state.filter)[2];
+  const col = COLUMNS.find((c) => c.key === state.sort.key);
+  return state.torrents
+    .filter((t) => pass(t) && (!state.search || t.name.toLowerCase().includes(state.search)))
+    .sort((a, b) => {
+      const [x, y] = [col.get(a), col.get(b)];
+      return (x < y ? -1 : x > y ? 1 : a.queue - b.queue) * state.sort.dir;
+    });
+}
+
+function render() {
+  ui.filters.replaceChildren(...FILTERS.map(([id, label, pass]) =>
+    h('button', { class: 'chip' + (state.filter === id ? ' on' : ''), type: 'button', onclick: () => { state.filter = id; render(); } },
+      label, h('b', {}, String(state.torrents.filter(pass).length)))));
+
+  ui.head.replaceChildren(...COLUMNS.map((c) =>
+    h('th', { class: c.cls, onclick: () => {
+      state.sort = { key: c.key, dir: state.sort.key === c.key ? -state.sort.dir : 1 };
+      render();
+    } }, c.label, state.sort.key === c.key ? h('span', { class: 'arrow' }, state.sort.dir > 0 ? '▲' : '▼') : null)));
+
+  const list = visible();
+  const keep = new Set(list.map((t) => t.hash));
+  for (const [hash, row] of state.rows) if (!keep.has(hash)) { row.tr.remove(); state.rows.delete(hash); }
+  list.forEach((t, i) => {
+    let row = state.rows.get(t.hash);
+    if (!row) { row = makeRow(t.hash); state.rows.set(t.hash, row); }
+    updateRow(row, t);
+    if (ui.body.children[i] !== row.tr) ui.body.insertBefore(row.tr, ui.body.children[i] || null);
+  });
+
+  ui.empty.hidden = list.length > 0;
+  if (!list.length) {
+    ui.empty.replaceChildren(...(state.torrents.length
+      ? [h('b', {}, 'Nothing matches'), 'Try another filter.']
+      : [h('b', {}, 'No torrents yet'), 'Press Add, or drop .torrent files anywhere on this page.']));
+  }
+
+  const any = state.selected.size > 0;
+  for (const b of [ui.resume, ui.pause, ui.top, ui.bottom, ui.remove]) b.disabled = !any;
+  ui.files.disabled = state.selected.size !== 1;
+
+  const s = state.status;
+  if (s) {
+    const fwd = { mapped: 'forwarded (UPnP)', searching: 'looking for router…', failed: 'not forwarded', off: null }[s.port_forwarding.state];
+    ui.foot.replaceChildren(
+      h('span', { class: 'rate down' }, rate(s.download_rate) || '0 B/s'),
+      h('span', { class: 'rate up' }, rate(s.upload_rate) || '0 B/s'),
+      h('span', {}, `${s.torrents} torrent${s.torrents === 1 ? '' : 's'}`),
+      h('span', {}, `${s.connections} connections`),
+      s.dht_nodes == null ? null : h('span', {}, `DHT ${s.dht_nodes} nodes`),
+      h('span', { title: s.port_forwarding.error || '' }, `Port ${s.listen_port}` + (fwd ? ` · ${fwd}` : '')),
+      h('span', { class: 'spacer' }), h('span', {}, 'Ferrite ' + s.version));
+  }
+}
+
+function makeRow(hash) {
+  const cell = (cls) => h('td', { class: cls });
+  const fill = h('i'), pct = h('span');
+  const st = h('span', { class: 'st' });
+  const row = {
+    hash, fill, pct, st,
+    queue: cell('c-queue r dim num'), name: cell('c-name name'), size: cell('c-size r num'),
+    bar: h('div', { class: 'bar' }, fill, pct), down: cell('c-down r num'), up: cell('c-up r num'),
+    peers: cell('c-peers r num'), eta: cell('c-eta r num'), ratio: cell('c-ratio r num dim'),
+  };
+  row.tr = h('tr', { onclick: (e) => select(hash, e), ondblclick: () => { select(hash); showDetails(); } },
+    row.queue, row.name, row.size, h('td', { class: 'c-progress' }, row.bar), h('td', { class: 'c-status' }, st),
+    row.down, row.up, row.peers, row.eta, row.ratio);
+  return row;
+}
+
+function updateRow(row, t) {
+  const set = (el, text) => { if (el.textContent !== text) el.textContent = text; };
+  const [cls, label] = statusOf(t);
+  set(row.queue, String(t.queue));
+  set(row.name, t.name);
+  row.name.title = t.name;
+  set(row.size, t.size_bytes ? bytes(t.size_bytes) : '');
+  row.fill.style.width = (t.progress * 100).toFixed(1) + '%';
+  set(row.pct, (Math.floor(t.progress * 1000) / 10).toFixed(1) + '%');
+  row.bar.className = 'bar s-' + cls;
+  row.st.className = 'st s-' + cls;
+  set(row.st, label);
+  set(row.down, rate(t.download_rate));
+  set(row.up, rate(t.upload_rate));
+  set(row.peers, t.peers ? `${t.peers} (${t.seeds})` : '');
+  set(row.eta, eta(t.eta_seconds));
+  set(row.ratio, ratio(t));
+  row.tr.classList.toggle('sel', state.selected.has(t.hash));
+}
+
+function select(hash, e) {
+  const order = visible().map((t) => t.hash);
+  if (hash == null) state.selected.clear();
+  else if (e && e.shiftKey && state.anchor) {
+    const [a, b] = [order.indexOf(state.anchor), order.indexOf(hash)].sort((x, y) => x - y);
+    state.selected = new Set(order.slice(Math.max(a, 0), b + 1));
+  } else if (e && (e.ctrlKey || e.metaKey)) {
+    state.selected.has(hash) ? state.selected.delete(hash) : state.selected.add(hash);
+    state.anchor = hash;
+  } else { state.selected = new Set([hash]); state.anchor = hash; }
+  render();
+}
+
+async function onSelected(method) {
+  if (await act(method, { hashes: [...state.selected] })) refresh();
+}
+
+async function moveSelected(to) {
+  // Keep a multi-selection in its current order.
+  let picked = state.torrents.filter((t) => state.selected.has(t.hash)).map((t) => t.hash);
+  if (to === 'top') picked = picked.reverse();
+  for (const hash of picked) if (!(await act('torrents.queue', { hash, to }))) break;
+  refresh();
+}
+
+document.addEventListener('keydown', (e) => {
+  if (!state.timer || document.querySelector('dialog[open]') || e.target.matches('input, textarea, select')) return;
+  if (e.key === 'Delete' && state.selected.size) showRemove();
+  else if (e.key === 'Escape') select(null);
+  else if (e.key === 'a' && (e.ctrlKey || e.metaKey)) {
+    e.preventDefault();
+    state.selected = new Set(visible().map((t) => t.hash));
+    render();
+  }
+});
+
+// ---------- dialogs ----------
+
+function fileList(files, checked) {
+  const boxes = files.map((f) => h('input', { type: 'checkbox', checked: checked(f) }));
+  const total = h('span', { class: 'caption' });
+  const update = () => {
+    const picked = files.filter((_, i) => boxes[i].checked);
+    total.textContent = `${picked.length} of ${files.length} files, ${bytes(picked.reduce((n, f) => n + f.size_bytes, 0))}`;
+  };
+  const all = (on) => () => { boxes.forEach((b) => { b.checked = on; }); update(); };
+  boxes.forEach((b) => b.addEventListener('change', update));
+  update();
+  const el = h('div', { class: 'col' },
+    h('div', { class: 'filetools' }, total, h('span', { class: 'spacer' }),
+      h('button', { class: 'btn ghost', type: 'button', onclick: all(true) }, 'All'),
+      h('button', { class: 'btn ghost', type: 'button', onclick: all(false) }, 'None')),
+    h('div', { class: 'files' }, files.map((f, i) =>
+      h('label', {}, boxes[i], h('span', { class: 'path', title: f.path }, f.path), h('span', { class: 'dim num' }, bytes(f.size_bytes))))));
+  return { el, skipped: () => files.filter((_, i) => !boxes[i].checked).map((f) => f.index) };
+}
+
+function readBase64(file) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result).split(',')[1] || '');
+    r.onerror = () => reject(new Error(`Could not read ${file.name}`));
+    r.readAsDataURL(file);
+  });
+}
+
+async function showAdd(dropped) {
+  let picked = [];        // [{ name, data }]
+  let chooser = null;     // file list, when exactly one torrent is picked
+  const magnets = h('textarea', { class: 'field', rows: '3', placeholder: 'magnet:?xt=urn:btih:…  (one per line)', 'aria-label': 'Magnet links' });
+  const input = h('input', { type: 'file', accept: '.torrent,application/x-bittorrent', multiple: true, hidden: true });
+  const drop = h('div', { class: 'drop', role: 'button', tabindex: '0' }, 'Choose .torrent files, or drop them here');
+  const preview = h('div', { class: 'col' });
+  const save = h('input', { class: 'field', type: 'text', placeholder: 'Default save path' });
+  const paused = h('input', { type: 'checkbox' });
+  rpc('settings.list').then((list) => {
+    const get = (key) => (list.find((s) => s.key === key) || {}).value;
+    save.placeholder = get('downloads.save_path') || save.placeholder;
+    paused.checked = get('downloads.start_paused') === 'true';
+  }).catch(() => {});
+
+  const take = async (files) => {
+    try {
+      picked = await Promise.all(files.map(async (f) => ({ name: f.name, data: await readBase64(f) })));
+      chooser = null;
+      drop.textContent = picked.length === 1 ? picked[0].name : `${picked.length} torrent files`;
+      preview.replaceChildren();
+      if (picked.length === 1) {
+        const info = await rpc('torrents.inspect', { data_base64: picked[0].data });
+        drop.textContent = `${info.name} · ${bytes(info.size_bytes)}`;
+        if (info.files.length > 1) { chooser = fileList(info.files, () => true); preview.replaceChildren(chooser.el); }
+      }
+    } catch (e) { picked = []; drop.textContent = 'Choose .torrent files, or drop them here'; toast(e.message); }
+  };
+  drop.onclick = () => input.click();
+  drop.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') input.click(); };
+  input.onchange = () => take([...input.files]);
+  drop.ondragover = (e) => { e.preventDefault(); drop.classList.add('over'); };
+  drop.ondragleave = () => drop.classList.remove('over');
+  drop.ondrop = (e) => { e.preventDefault(); e.stopPropagation(); drop.classList.remove('over'); take([...e.dataTransfer.files]); };
+  if (dropped) take(dropped);
+
+  dialog('Add torrents', [
+    h('label', { class: 'col' }, h('span', {}, 'Magnet links'), magnets),
+    drop, input, preview,
+    h('label', { class: 'col' }, h('span', {}, 'Save to (a folder on the machine Ferrite runs on)'), save),
+    h('label', { class: 'row' }, paused, 'Add paused'),
+  ], (close) => [
+    h('button', { class: 'btn', type: 'button', onclick: close }, 'Cancel'),
+    h('button', { class: 'btn primary', type: 'submit', onclick: async (e) => {
+      const common = { save_path: save.value.trim(), paused: paused.checked };
+      const jobs = [
+        ...magnets.value.split('\n').map((l) => l.trim()).filter(Boolean).map((source) => ({ source, ...common })),
+        ...picked.map((p) => ({ data_base64: p.data, skip: chooser ? chooser.skipped() : [], ...common })),
+      ];
+      if (!jobs.length) return toast('Paste a magnet link or choose a .torrent file.');
+      e.target.disabled = true;
+      let added = 0;
+      for (const job of jobs) if (await act('torrents.add', job)) added++;
+      if (added) toast(`Added ${added} torrent${added === 1 ? '' : 's'}`, true);
+      if (added === jobs.length) close(); else e.target.disabled = false;
+      refresh();
+    } }, 'Add'),
+  ]);
+  if (!dropped) magnets.focus();
+}
+
+function showRemove() {
+  const targets = state.torrents.filter((t) => state.selected.has(t.hash));
+  if (!targets.length) return;
+  const del = h('input', { type: 'checkbox' });
+  dialog(targets.length === 1 ? 'Remove torrent?' : `Remove ${targets.length} torrents?`, [
+    h('div', {}, targets.length === 1 ? targets[0].name : targets.slice(0, 6).map((t) => h('div', {}, t.name))),
+    targets.length > 6 ? h('div', { class: 'dim' }, `…and ${targets.length - 6} more`) : null,
+    h('label', { class: 'row' }, del, 'Also delete the downloaded files'),
+  ], (close) => [
+    h('button', { class: 'btn', type: 'button', onclick: close }, 'Cancel'),
+    h('button', { class: 'btn primary', type: 'submit', onclick: async () => {
+      for (const t of targets) await act('torrents.remove', { hash: t.hash, delete_files: del.checked });
+      state.selected.clear();
+      close();
+      refresh();
+    } }, 'Remove'),
+  ]);
+}
+
+async function showDetails() {
+  const t = state.torrents.find((x) => state.selected.has(x.hash));
+  if (!t) return;
+  const files = (await act('torrents.files', { hash: t.hash })) || [];
+  const chooser = files.length ? fileList(files, (f) => f.download) : null;
+  const row = (k, v) => [h('dt', {}, k), h('dd', {}, v)];
+  dialog(t.name, [
+    h('dl', { class: 'kv' },
+      row('Status', statusOf(t)[1]), row('Save path', t.save_path),
+      row('Size', `${bytes(t.completed_bytes)} of ${bytes(t.size_bytes)}`),
+      row('Uploaded', `${bytes(t.uploaded_bytes)} (ratio ${ratio(t) || '0.00'})`),
+      row('Peers', `${t.peers} connected, ${t.seeds} seeds`), row('Info-hash', t.hash)),
+    chooser ? chooser.el : h('div', { class: 'dim' }, 'The file list is known once the metadata has been fetched.'),
+  ], (close) => [
+    h('button', { class: 'btn', type: 'button', onclick: close }, 'Close'),
+    chooser && files.length > 1 ? h('button', { class: 'btn primary', type: 'submit', onclick: async () => {
+      if (await act('torrents.select_files', { hash: t.hash, skip: chooser.skipped() })) { close(); refresh(); }
+    } }, 'Apply file selection') : null,
+  ], true);
+}
+
+const SECTION_TITLES = {
+  downloads: 'Downloads', connection: 'Connection', speed: 'Speed', bittorrent: 'BitTorrent',
+  agents: 'Agents & automation', web: 'Web interface',
+};
+
+async function showSettings() {
+  const list = await act('settings.list');
+  if (!list) return;
+  const content = h('div', { class: 'settings' });
+  let section = null;
+  for (const s of list) {
+    const name = s.key.split('.')[0];
+    if (!SECTION_TITLES[name]) continue; // desktop-only settings (tray, theme)
+    if (name !== section) { section = name; content.append(h('h3', {}, SECTION_TITLES[name])); }
+    let control;
+    const commit = async (value, revert) => {
+      try { await rpc('settings.set', { key: s.key, value }); s.value = String(value); }
+      catch (e) { toast(e.message); revert(); }
+    };
+    if (s.type === 'bool') {
+      control = h('input', { type: 'checkbox', checked: s.value === 'true', disabled: s.user_only,
+        onchange: (e) => commit(e.target.checked, () => { e.target.checked = s.value === 'true'; }) });
+    } else if (s.type === 'choice') {
+      control = h('select', { class: 'field', disabled: s.user_only, onchange: (e) => commit(e.target.value, () => { e.target.value = s.value; }) },
+        s.options.map((o) => h('option', { value: o, selected: o === s.value }, o)));
+    } else {
+      const numeric = s.type === 'integer' || s.type === 'number';
+      control = h('input', { class: 'field' + (numeric ? ' num' : ' long'), type: numeric ? 'number' : 'text', value: s.value,
+        min: s.min, max: s.max, step: s.type === 'number' ? '0.1' : null, disabled: s.user_only,
+        onchange: (e) => commit(e.target.value, () => { e.target.value = s.value; }) });
+    }
+    content.append(h('div', { class: 'set' },
+      h('div', { class: 'what' }, s.label, s.needs_restart ? h('span', { class: 'badge' }, 'restart') : null,
+        h('small', {}, s.help + (s.user_only ? ' Change it in config.toml.' : ''))),
+      control, s.unit ? h('span', { class: 'unit' }, s.unit) : null));
+  }
+  const where = state.status ? h('div', { class: 'caption' }, 'Config file: ' + state.status.config_file) : null;
+  dialog('Settings', [content, where], (close) => [h('button', { class: 'btn primary', type: 'button', onclick: close }, 'Done')], true);
+}
+
+// ---------- start ----------
+
+document.addEventListener('visibilitychange', () => { if (!document.hidden && state.timer) refresh(); });
+fetch('/api/session').then((r) => r.json()).then((s) => (s.signed_in ? showMain() : showLogin())).catch(showLogin);

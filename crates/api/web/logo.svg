@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 32 32" role="img" aria-label="Ferrite">
+  <rect width="32" height="32" rx="7" fill="#f26b3a"/>
+  <path fill="#fff" transform="translate(4.4 4.4) scale(0.725)" d="M6 28V12C6 6.5 9.5 4 15 4H27L23 9H15C12.8 9 12 10 12 12V14H24L20 19H12V24Z"/>
+</svg>

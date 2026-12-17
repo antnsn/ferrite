@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+members = ["crates/bencode", "crates/engine", "crates/config", "crates/api", "crates/ui", "crates/render", "apps/cli",
+    "apps/daemon", "apps/windows"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+ferrite-bencode = { path = "crates/bencode" }
+ferrite-engine = { path = "crates/engine" }
+ferrite-config = { path = "crates/config" }
+ferrite-api = { path = "crates/api" }
+ferrite-ui = { path = "crates/ui" }
+ferrite-render = { path = "crates/render" }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+
+# Password hashing is unusably slow unoptimized.
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.pbkdf2]
+opt-level = 3
+[profile.dev.package.hmac]
+opt-level = 3

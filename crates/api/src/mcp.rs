@@ -1,0 +1,300 @@
+//! A Model Context Protocol server on stdio, so AI agents (Claude Code,
+//! Claude Desktop, and other MCP clients) can drive a running Ferrite.
+//!
+//! It is a thin bridge: every tool call is forwarded to the app's control
+//! port. Register it with an MCP client as the command `ferrite-cli mcp`.
+
+use std::io::{BufRead, Write};
+use std::path::Path;
+
+use serde_json::{Value, json};
+
+use crate::server::request;
+
+const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
+
+struct Tool {
+    name: &'static str,
+    /// Control-port method the tool maps to.
+    method: &'static str,
+    description: &'static str,
+    schema: fn() -> Value,
+    read_only: bool,
+    destructive: bool,
+}
+
+fn no_params() -> Value {
+    json!({ "type": "object", "properties": {} })
+}
+
+fn target_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "hashes": { "type": "array", "items": { "type": "string" }, "description": "Info-hashes (or unique prefixes of at least 6 hex characters)." },
+            "all": { "type": "boolean", "description": "Apply to every torrent." }
+        }
+    })
+}
+
+const TOOLS: [Tool; 12] = [
+    Tool {
+        name: "ferrite_status",
+        method: "status",
+        description: "Overall state of the Ferrite BitTorrent client: total transfer rates (bytes/s), open connections, DHT nodes, listening port and the path of its config file.",
+        schema: no_params,
+        read_only: true,
+        destructive: false,
+    },
+    Tool {
+        name: "list_torrents",
+        method: "torrents.list",
+        description: "List torrents with hash, name, state, progress (0-1), sizes, rates (bytes/s), peers and ETA. Optionally filter by state.",
+        schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "state": { "type": "string", "enum": ["fetching_metadata", "checking", "downloading", "seeding", "queued", "paused", "error"] }
+                }
+            })
+        },
+        read_only: true,
+        destructive: false,
+    },
+    Tool {
+        name: "get_torrent",
+        method: "torrents.get",
+        description: "Details of one torrent.",
+        schema: || json!({ "type": "object", "properties": { "hash": { "type": "string" } }, "required": ["hash"] }),
+        read_only: true,
+        destructive: false,
+    },
+    Tool {
+        name: "add_torrent",
+        method: "torrents.add",
+        description: "Add a torrent from a magnet link, a 40-character info-hash, or the path of a .torrent file on this computer. Downloads start immediately unless 'paused' is true.",
+        schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string", "description": "Magnet URI, info-hash, or local .torrent path." },
+                    "save_path": { "type": "string", "description": "Folder to download into; defaults to the configured save path." },
+                    "paused": { "type": "boolean" }
+                },
+                "required": ["source"]
+            })
+        },
+        read_only: false,
+        destructive: false,
+    },
+    Tool {
+        name: "list_files",
+        method: "torrents.files",
+        description: "The files inside a torrent: index, path, size and whether each is selected for download.",
+        schema: || json!({ "type": "object", "properties": { "hash": { "type": "string" } }, "required": ["hash"] }),
+        read_only: true,
+        destructive: false,
+    },
+    Tool {
+        name: "select_files",
+        method: "torrents.select_files",
+        description: "Choose which files of a torrent to download. Give either 'download' (indices to fetch; all others are skipped) or 'skip' (indices to leave out). Indices come from list_files. Data already downloaded is kept.",
+        schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "hash": { "type": "string" },
+                    "download": { "type": "array", "items": { "type": "integer" } },
+                    "skip": { "type": "array", "items": { "type": "integer" } }
+                },
+                "required": ["hash"]
+            })
+        },
+        read_only: false,
+        destructive: false,
+    },
+    Tool {
+        name: "move_in_queue",
+        method: "torrents.queue",
+        description: "Move a torrent within the queue. list_torrents returns torrents in queue order; with queueing on, the first ones get the active slots and the rest are 'queued'.",
+        schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "hash": { "type": "string" },
+                    "to": { "type": "string", "enum": ["top", "up", "down", "bottom"] }
+                },
+                "required": ["hash", "to"]
+            })
+        },
+        read_only: false,
+        destructive: false,
+    },
+    Tool {
+        name: "pause_torrents",
+        method: "torrents.pause",
+        description: "Pause the given torrents, or all of them.",
+        schema: target_schema,
+        read_only: false,
+        destructive: false,
+    },
+    Tool {
+        name: "resume_torrents",
+        method: "torrents.resume",
+        description: "Resume the given torrents, or all of them.",
+        schema: target_schema,
+        read_only: false,
+        destructive: false,
+    },
+    Tool {
+        name: "remove_torrent",
+        method: "torrents.remove",
+        description: "Remove a torrent from Ferrite. Downloaded data is kept unless 'delete_files' is true, which only works if the user has enabled 'Agents may delete files' in Ferrite's settings.",
+        schema: || {
+            json!({
+                "type": "object",
+                "properties": { "hash": { "type": "string" }, "delete_files": { "type": "boolean" } },
+                "required": ["hash"]
+            })
+        },
+        read_only: false,
+        destructive: true,
+    },
+    Tool {
+        name: "list_settings",
+        method: "settings.list",
+        description: "Every Ferrite setting with its key, current value, type, allowed range or options, and whether a change needs a restart.",
+        schema: no_params,
+        read_only: true,
+        destructive: false,
+    },
+    Tool {
+        name: "set_setting",
+        method: "settings.set",
+        description: "Change one setting by key (see list_settings), e.g. key 'speed.download_limit' value '2048' (KiB/s, 0 = unlimited). Takes effect immediately unless the setting needs a restart; the config file is updated.",
+        schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "key": { "type": "string" },
+                    "value": { "type": ["string", "number", "boolean"] }
+                },
+                "required": ["key", "value"]
+            })
+        },
+        read_only: false,
+        destructive: false,
+    },
+];
+
+fn tool_list() -> Value {
+    let tools: Vec<Value> = TOOLS
+        .iter()
+        .map(|t| {
+            json!({
+                "name": t.name,
+                "description": t.description,
+                "inputSchema": (t.schema)(),
+                "annotations": { "readOnlyHint": t.read_only, "destructiveHint": t.destructive, "openWorldHint": false },
+            })
+        })
+        .collect();
+    json!({ "tools": tools })
+}
+
+/// Answer one JSON-RPC message. `None` for notifications.
+fn handle(msg: &Value, call: &dyn Fn(&str, &Value) -> Result<Value, String>) -> Option<Value> {
+    let id = msg.get("id").filter(|id| !id.is_null())?.clone();
+    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+    let result = match method {
+        "initialize" => {
+            let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or("");
+            let version = PROTOCOL_VERSIONS.iter().find(|v| **v == asked).unwrap_or(&PROTOCOL_VERSIONS[0]);
+            Ok(json!({
+                "protocolVersion": version,
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "ferrite", "title": "Ferrite", "version": env!("CARGO_PKG_VERSION") },
+                "instructions": "Controls the Ferrite BitTorrent client running on this computer. Rates are bytes per second; speed-limit settings are KiB/s. Torrents are addressed by info-hash.",
+            }))
+        }
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(tool_list()),
+        "tools/call" => {
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            match TOOLS.iter().find(|t| t.name == name) {
+                None => Err((-32602, format!("unknown tool '{name}'"))),
+                Some(tool) => Ok(match call(tool.method, &args) {
+                    Ok(v) => json!({
+                        "content": [{ "type": "text", "text": serde_json::to_string_pretty(&v).unwrap_or_default() }],
+                        "isError": false,
+                    }),
+                    // Tool failures are results the model can read and react to.
+                    Err(e) => json!({ "content": [{ "type": "text", "text": e }], "isError": true }),
+                }),
+            }
+        }
+        _ => Err((-32601, format!("method not found: {method}"))),
+    };
+    Some(match result {
+        Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+        Err((code, message)) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } }),
+    })
+}
+
+/// Serve MCP on stdin/stdout until the client closes the pipe.
+pub fn run_stdio(state_dir: &Path) -> std::io::Result<()> {
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    let call = |method: &str, params: &Value| request(state_dir, method, params);
+    for line in stdin.lock().lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let reply = match serde_json::from_str::<Value>(&line) {
+            Ok(msg) => handle(&msg, &call),
+            Err(e) => Some(json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": e.to_string() } })),
+        };
+        if let Some(reply) = reply {
+            writeln!(stdout, "{reply}")?;
+            stdout.flush()?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protocol() {
+        let call = |method: &str, params: &Value| match method {
+            "status" => Ok(json!({ "torrents": 2 })),
+            "torrents.remove" => Err(format!("refused {}", params["hash"])),
+            _ => Err("unexpected".into()),
+        };
+        let init = handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-03-26" } }), &call).unwrap();
+        assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+        assert!(handle(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }), &call).is_none());
+
+        let list = handle(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }), &call).unwrap();
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), TOOLS.len());
+        assert!(tools.iter().all(|t| t["inputSchema"]["type"] == "object"));
+
+        let ok = handle(&json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "ferrite_status" } }), &call).unwrap();
+        assert_eq!(ok["result"]["isError"], false);
+        assert!(ok["result"]["content"][0]["text"].as_str().unwrap().contains("\"torrents\": 2"));
+
+        let failed = handle(&json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": { "name": "remove_torrent", "arguments": { "hash": "abc" } } }), &call).unwrap();
+        assert_eq!(failed["result"]["isError"], true);
+        assert_eq!(failed["result"]["content"][0]["text"], "refused \"abc\"");
+
+        let unknown = handle(&json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": { "name": "nope" } }), &call).unwrap();
+        assert_eq!(unknown["error"]["code"], -32602);
+        assert_eq!(handle(&json!({ "jsonrpc": "2.0", "id": 6, "method": "resources/list" }), &call).unwrap()["error"]["code"], -32601);
+    }
+}

@@ -1,0 +1,16 @@
+[package]
+name = "ferrite-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ferrite-daemon"
+path = "src/main.rs"
+
+[dependencies]
+ferrite-engine.workspace = true
+ferrite-config.workspace = true
+ferrite-api.workspace = true
+tokio = { workspace = true, features = ["signal"] }

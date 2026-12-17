@@ -1,0 +1,18 @@
+[package]
+name = "ferrite-render"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ferrite-ui.workspace = true
+glyphon = "0.9"
+wgpu = "25"
+raw-window-handle = "0.6"
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+png = "0.18"
+
+[dev-dependencies]
+ferrite-engine.workspace = true

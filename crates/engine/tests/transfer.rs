@@ -1,0 +1,350 @@
+//! End-to-end: one session seeds, another downloads over real TCP on localhost.
+
+use std::net::SocketAddr;
+use std::path::Path;
+use std::time::Duration;
+
+use ferrite_engine::{Session, SessionConfig, TorrentState, create_torrent};
+
+fn config(dir: &Path, state: Option<&Path>) -> SessionConfig {
+    let mut cfg = SessionConfig::new(dir);
+    cfg.listen_port = 0;
+    cfg.dht = false;
+    cfg.state_dir = state.map(Path::to_path_buf);
+    cfg
+}
+
+fn random_bytes(n: usize) -> Vec<u8> {
+    let mut rng = fastrand::Rng::with_seed(n as u64);
+    (0..n).map(|_| rng.u8(..)).collect()
+}
+
+async fn wait_for(session: &Session, hash: &[u8; 20], want: TorrentState) {
+    for _ in 0..600 {
+        if session.status(hash).unwrap().state == want {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("timed out waiting for {want:?}: {:?}", session.status(hash).unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn single_file_transfer_and_resume() {
+    let seed_dir = tempfile::tempdir().unwrap();
+    let leech_dir = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    // Not a multiple of the piece or block size, to exercise the short tail.
+    let data = random_bytes(1_300_007);
+    std::fs::write(seed_dir.path().join("data.bin"), &data).unwrap();
+    let torrent = create_torrent(&seed_dir.path().join("data.bin"), 65536, &[]).unwrap();
+
+    let rt = tokio::runtime::Handle::current();
+    let seeder = Session::new(config(seed_dir.path(), None), rt.clone()).unwrap();
+    let hash = seeder.add_torrent_bytes(&torrent, None).unwrap();
+    wait_for(&seeder, &hash, TorrentState::Seeding).await;
+    assert!(seeder.add_torrent_bytes(&torrent, None).is_err(), "duplicate must be rejected");
+
+    let leecher = Session::new(config(leech_dir.path(), Some(state_dir.path())), rt.clone()).unwrap();
+    leecher.add_torrent_bytes(&torrent, None).unwrap();
+    assert_eq!(leecher.status(&hash).unwrap().completed, 0);
+    let addr: SocketAddr = ([127, 0, 0, 1], seeder.listen_port()).into();
+    leecher.add_peer(&hash, addr).unwrap();
+    wait_for(&leecher, &hash, TorrentState::Seeding).await;
+
+    assert_eq!(std::fs::read(leech_dir.path().join("data.bin")).unwrap(), data);
+    let st = leecher.status(&hash).unwrap();
+    assert_eq!(st.completed, data.len() as u64);
+    assert!(seeder.status(&hash).unwrap().uploaded >= data.len() as u64);
+
+    // A new session over the same state dir restores the torrent as complete.
+    leecher.shutdown();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let restored = Session::new(config(leech_dir.path(), Some(state_dir.path())), rt).unwrap();
+    wait_for(&restored, &hash, TorrentState::Seeding).await;
+    assert_eq!(restored.torrents().len(), 1);
+
+    restored.remove(&hash, true).unwrap();
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert!(!leech_dir.path().join("data.bin").exists());
+    assert_eq!(std::fs::read_dir(state_dir.path()).unwrap().count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multi_file_transfer_with_partial_data() {
+    let seed_dir = tempfile::tempdir().unwrap();
+    let leech_dir = tempfile::tempdir().unwrap();
+    let root = seed_dir.path().join("album");
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    let a = random_bytes(200_000);
+    let b = random_bytes(70_001);
+    std::fs::write(root.join("a.bin"), &a).unwrap();
+    std::fs::write(root.join("sub").join("b.bin"), &b).unwrap();
+    std::fs::write(root.join("empty.txt"), b"").unwrap();
+    let torrent = create_torrent(&root, 32768, &[]).unwrap();
+
+    // The leecher already has the first file; only the rest should transfer.
+    std::fs::create_dir_all(leech_dir.path().join("album")).unwrap();
+    std::fs::write(leech_dir.path().join("album").join("a.bin"), &a).unwrap();
+
+    let rt = tokio::runtime::Handle::current();
+    let seeder = Session::new(config(seed_dir.path(), None), rt.clone()).unwrap();
+    let hash = seeder.add_torrent_bytes(&torrent, None).unwrap();
+    wait_for(&seeder, &hash, TorrentState::Seeding).await;
+
+    let leecher = Session::new(config(leech_dir.path(), None), rt).unwrap();
+    leecher.add_torrent_bytes(&torrent, None).unwrap();
+    wait_for(&leecher, &hash, TorrentState::Downloading).await;
+    assert!(leecher.status(&hash).unwrap().completed >= 196_608, "existing data should verify");
+
+    // This time the seeder dials out to the leecher.
+    let addr: SocketAddr = ([127, 0, 0, 1], leecher.listen_port()).into();
+    seeder.add_peer(&hash, addr).unwrap();
+    wait_for(&leecher, &hash, TorrentState::Seeding).await;
+
+    let out = leech_dir.path().join("album");
+    assert_eq!(std::fs::read(out.join("a.bin")).unwrap(), a);
+    assert_eq!(std::fs::read(out.join("sub").join("b.bin")).unwrap(), b);
+    assert!(out.join("empty.txt").exists());
+    assert!(leecher.status(&hash).unwrap().downloaded < 120_000, "verified data was re-downloaded");
+}
+
+/// Trackerless: the leecher only has a magnet link. It must find the seeder
+/// through the DHT, fetch the metadata from it, then download the data.
+#[tokio::test(flavor = "multi_thread")]
+async fn magnet_via_dht() {
+    let seed_dir = tempfile::tempdir().unwrap();
+    let leech_dir = tempfile::tempdir().unwrap();
+    let router_dir = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    let data = random_bytes(400_123);
+    std::fs::write(seed_dir.path().join("magnet.bin"), &data).unwrap();
+    let torrent = create_torrent(&seed_dir.path().join("magnet.bin"), 32768, &[]).unwrap();
+    let rt = tokio::runtime::Handle::current();
+
+    // A node with no torrents that the other two bootstrap from.
+    let mut cfg = config(router_dir.path(), None);
+    cfg.dht = true;
+    cfg.dht_bootstrap = Vec::new();
+    let router = Session::new(cfg, rt.clone()).unwrap();
+    let bootstrap = vec![format!("127.0.0.1:{}", router.listen_port())];
+
+    let mut cfg = config(seed_dir.path(), None);
+    cfg.dht = true;
+    cfg.dht_bootstrap = bootstrap.clone();
+    let seeder = Session::new(cfg, rt.clone()).unwrap();
+    let hash = seeder.add_torrent_bytes(&torrent, None).unwrap();
+    wait_for(&seeder, &hash, TorrentState::Seeding).await;
+
+    let mut cfg = config(leech_dir.path(), Some(state_dir.path()));
+    cfg.dht = true;
+    cfg.dht_bootstrap = bootstrap;
+    let leecher = Session::new(cfg, rt).unwrap();
+    let uri = format!("magnet:?xt=urn:btih:{}&dn=pending+name", ferrite_engine::hex(&hash));
+    assert_eq!(leecher.add_magnet(&uri, None).unwrap(), hash);
+    let st = leecher.status(&hash).unwrap();
+    assert_eq!((st.state, st.name.as_str()), (TorrentState::Metadata, "pending name"));
+    assert!(leecher.add_magnet(&uri, None).is_err(), "duplicate must be rejected");
+
+    wait_for(&leecher, &hash, TorrentState::Seeding).await;
+    assert_eq!(std::fs::read(leech_dir.path().join("magnet.bin")).unwrap(), data);
+    assert_eq!(leecher.status(&hash).unwrap().name, "magnet.bin");
+    assert!(leecher.dht_nodes().unwrap() >= 1);
+    // The fetched metadata was persisted as a regular .torrent.
+    let saved = state_dir.path().join(format!("{}.torrent", ferrite_engine::hex(&hash)));
+    assert_eq!(ferrite_engine::Metainfo::from_bytes(&std::fs::read(saved).unwrap()).unwrap().info_hash, hash);
+    assert!(!saved_magnet(state_dir.path()));
+}
+
+fn saved_magnet(dir: &Path) -> bool {
+    std::fs::read_dir(dir).unwrap().any(|e| e.unwrap().path().extension().is_some_and(|x| x == "magnet"))
+}
+
+/// Live settings: add paused, a download limit that paces the transfer, and
+/// a share ratio that stops the seeder.
+#[tokio::test(flavor = "multi_thread")]
+async fn settings_take_effect() {
+    let seed_dir = tempfile::tempdir().unwrap();
+    let leech_dir = tempfile::tempdir().unwrap();
+    let data = random_bytes(600_000);
+    std::fs::write(seed_dir.path().join("limited.bin"), &data).unwrap();
+    let torrent = create_torrent(&seed_dir.path().join("limited.bin"), 32768, &[]).unwrap();
+    let rt = tokio::runtime::Handle::current();
+
+    let seeder = Session::new(config(seed_dir.path(), None), rt.clone()).unwrap();
+    let hash = seeder.add_torrent_bytes(&torrent, None).unwrap();
+    wait_for(&seeder, &hash, TorrentState::Seeding).await;
+
+    let mut cfg = config(leech_dir.path(), None);
+    cfg.settings.start_paused = true;
+    let leecher = Session::new(cfg, rt).unwrap();
+    leecher.add_torrent_bytes(&torrent, None).unwrap();
+    wait_for(&leecher, &hash, TorrentState::Paused).await;
+
+    // 600 kB at 200 kB/s cannot finish in under ~2 s (minus the initial burst).
+    let mut settings = leecher.settings();
+    settings.download_limit = 200_000;
+    // A program to run on completion; it leaves a marker file.
+    settings.on_finished = Some(if cfg!(windows) {
+        r#"cmd /C copy NUL "%D\finished-%C.txt""#.to_string()
+    } else {
+        r#"touch "%D/finished-%C.txt""#.to_string()
+    });
+    leecher.apply_settings(settings.clone());
+    assert_eq!(leecher.settings(), settings);
+    let started = std::time::Instant::now();
+    leecher.resume(&hash).unwrap();
+    leecher.add_peer(&hash, ([127, 0, 0, 1], seeder.listen_port()).into()).unwrap();
+    wait_for(&leecher, &hash, TorrentState::Seeding).await;
+    let secs = started.elapsed().as_secs_f64();
+    assert!((1.8..15.0).contains(&secs), "limited transfer took {secs:.2}s");
+    assert_eq!(std::fs::read(leech_dir.path().join("limited.bin")).unwrap(), data);
+    let marker = leech_dir.path().join("finished-1.txt");
+    for _ in 0..100 {
+        if marker.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(marker.exists(), "the on-finished program did not run");
+
+    // The seeder has uploaded the whole torrent once, so a ratio limit of
+    // 1.0 switched on now stops it.
+    let mut settings = seeder.settings();
+    settings.ratio_limit = Some(1.0);
+    seeder.apply_settings(settings);
+    wait_for(&seeder, &hash, TorrentState::Paused).await;
+}
+
+/// Only selected files are downloaded; selecting the rest later resumes
+/// the download, and the choice survives a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn file_selection() {
+    use ferrite_engine::AddOptions;
+    let seed_dir = tempfile::tempdir().unwrap();
+    let leech_dir = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    let root = seed_dir.path().join("pack");
+    std::fs::create_dir_all(&root).unwrap();
+    let (first, second, third) = (random_bytes(300_000), random_bytes(400_000), random_bytes(150_000));
+    std::fs::write(root.join("1-first.bin"), &first).unwrap();
+    std::fs::write(root.join("2-second.bin"), &second).unwrap();
+    std::fs::write(root.join("3-third.bin"), &third).unwrap();
+    let torrent = create_torrent(&root, 32768, &[]).unwrap();
+    let rt = tokio::runtime::Handle::current();
+
+    let seeder = Session::new(config(seed_dir.path(), None), rt.clone()).unwrap();
+    let hash = seeder.add_torrent_bytes(&torrent, None).unwrap();
+    wait_for(&seeder, &hash, TorrentState::Seeding).await;
+    let seed_addr: SocketAddr = ([127, 0, 0, 1], seeder.listen_port()).into();
+
+    // Skip the big middle file.
+    let leecher = Session::new(config(leech_dir.path(), Some(state_dir.path())), rt.clone()).unwrap();
+    let options = AddOptions { skip: vec![false, true, false], ..AddOptions::default() };
+    leecher.add_torrent_with(&torrent, options).unwrap();
+    let files = leecher.files(&hash).unwrap();
+    assert_eq!(files.iter().map(|f| (f.length, f.skipped)).collect::<Vec<_>>(), [(300_000, false), (400_000, true), (150_000, false)]);
+    leecher.add_peer(&hash, seed_addr).unwrap();
+    wait_for(&leecher, &hash, TorrentState::Seeding).await;
+
+    let out = leech_dir.path().join("pack");
+    assert_eq!(std::fs::read(out.join("1-first.bin")).unwrap(), first);
+    assert_eq!(std::fs::read(out.join("3-third.bin")).unwrap(), third);
+    let st = leecher.status(&hash).unwrap();
+    assert_eq!(st.completed, st.total_size);
+    // Whole pieces only: the two wanted files plus at most the pieces they share with the skipped one.
+    assert!((450_000..=450_000 + 2 * 32768).contains(&st.total_size), "selected size {}", st.total_size);
+    assert!(st.downloaded < 600_000, "skipped file was downloaded: {}", st.downloaded);
+
+    // The selection is part of the resume data.
+    leecher.shutdown();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let leecher = Session::new(config(leech_dir.path(), Some(state_dir.path())), rt).unwrap();
+    wait_for(&leecher, &hash, TorrentState::Seeding).await;
+    assert!(leecher.files(&hash).unwrap()[1].skipped);
+
+    // Select everything: the torrent goes back to downloading and completes.
+    leecher.set_skipped(&hash, &[false, false, false]).unwrap();
+    assert_eq!(leecher.status(&hash).unwrap().state, TorrentState::Downloading);
+    leecher.add_peer(&hash, seed_addr).unwrap();
+    wait_for(&leecher, &hash, TorrentState::Seeding).await;
+    assert_eq!(std::fs::read(out.join("2-second.bin")).unwrap(), second);
+    assert_eq!(leecher.status(&hash).unwrap().total_size, 850_000);
+}
+
+/// A paused magnet link is still paused after a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn paused_magnet_stays_paused() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Handle::current();
+    let uri = "magnet:?xt=urn:btih:c12fe1c06bba254a9dc9f519b335aa7c1367a88a&dn=later";
+
+    let session = Session::new(config(dir.path(), Some(state_dir.path())), rt.clone()).unwrap();
+    let hash = session.add_magnet(uri, None).unwrap();
+    session.pause(&hash).unwrap();
+    session.shutdown();
+    drop(session);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let session = Session::new(config(dir.path(), Some(state_dir.path())), rt).unwrap();
+    let st = session.status(&hash).unwrap();
+    assert_eq!((st.state, st.name.as_str()), (TorrentState::Paused, "later"));
+    session.resume(&hash).unwrap();
+    assert_eq!(session.status(&hash).unwrap().state, TorrentState::Metadata);
+}
+
+/// Queueing: only `max_active_downloads` torrents run, in queue order;
+/// pausing or reordering hands the slot on, and the order survives a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn queue_limits_active_downloads() {
+    use ferrite_engine::QueueMove;
+    let src = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Handle::current();
+    let torrents: Vec<Vec<u8>> = (0..3)
+        .map(|i| {
+            let path = src.path().join(format!("q{i}.bin"));
+            std::fs::write(&path, random_bytes(50_000 + i)).unwrap();
+            create_torrent(&path, 32768, &[]).unwrap()
+        })
+        .collect();
+    // One torrent whose data is already in place: a seed, not a download.
+    std::fs::copy(src.path().join("q2.bin"), dir.path().join("q2.bin")).unwrap();
+
+    let mut cfg = config(dir.path(), Some(state_dir.path()));
+    cfg.settings.queueing = true;
+    cfg.settings.max_active_downloads = 1;
+    let session = Session::new(cfg.clone(), rt.clone()).unwrap();
+    let h: Vec<_> = torrents.iter().map(|t| session.add_torrent_bytes(t, None).unwrap()).collect();
+    let states = |s: &Session| h.iter().map(|x| s.status(x).unwrap().state).collect::<Vec<_>>();
+
+    use TorrentState::{Downloading, Paused, Queued, Seeding};
+    wait_for(&session, &h[2], Seeding).await;
+    assert_eq!(states(&session), [Downloading, Queued, Seeding]);
+
+    session.pause(&h[0]).unwrap();
+    assert_eq!(states(&session), [Paused, Downloading, Seeding]);
+    session.resume(&h[0]).unwrap();
+    assert_eq!(states(&session), [Downloading, Queued, Seeding], "the first in line takes the slot back");
+
+    session.move_in_queue(&h[1], QueueMove::Top).unwrap();
+    assert_eq!(states(&session), [Queued, Downloading, Seeding]);
+
+    // Lifting the limit starts everything; a limit on seeds queues those.
+    let mut s = session.settings();
+    s.max_active_downloads = 0;
+    s.max_active_torrents = 2;
+    session.apply_settings(s);
+    assert_eq!(states(&session), [Downloading, Downloading, Queued], "downloads come before seeds");
+
+    session.shutdown();
+    drop(session);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let session = Session::new(cfg, rt).unwrap();
+    let order: Vec<_> = session.torrents().iter().map(|t| t.info_hash).collect();
+    assert_eq!(order, [h[1], h[0], h[2]]);
+    wait_for(&session, &h[2], Seeding).await;
+    assert_eq!(states(&session), [Queued, Downloading, Seeding], "queued is not persisted as paused");
+}

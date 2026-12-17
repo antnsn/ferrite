@@ -1,0 +1,123 @@
+# Ferrite
+
+A BitTorrent client written entirely in Rust: its own engine, a GPU-drawn
+desktop app, a headless daemon with a web interface, and a control API that
+AI agents can use.
+
+Ferrite is young. It downloads and seeds real torrents today, but it does not
+yet have everything a mature client has; see [Status](#status).
+
+## What is in the box
+
+| Program | What it is |
+| --- | --- |
+| `ferrite` | Desktop app (Windows for now): native window, content drawn with wgpu |
+| `ferrite-daemon` | Headless: engine + web interface, for servers and containers |
+| `ferrite-cli` | Download from a terminal, create torrents, control a running Ferrite, MCP server |
+
+All three share the same engine, the same `config.toml` and the same control API.
+
+## Features
+
+- Torrent files and magnet links, DHT, peer exchange, HTTP and UDP trackers
+- Choose which files to download and where, when adding or later
+- Queueing (maximum active downloads / uploads / torrents), in an order you control
+- Global speed limits with an alternative set, connection limits
+- Stop seeding at a share ratio or after a time
+- Run a program when a download finishes (started without a shell, so torrent
+  names cannot inject commands)
+- Watch folder
+- UPnP port forwarding
+- One commented TOML config file, reloaded while Ferrite runs
+- Web interface with password sign-in
+- Control port and [MCP](https://modelcontextprotocol.io) server for scripts and AI agents
+
+## Docker
+
+```sh
+docker build -t ferrite .
+docker run -d --name ferrite \
+  -p 13005:13005 -p 13003:13003 -p 13003:13003/udp \
+  -v ferrite-config:/config -v /path/to/downloads:/downloads \
+  -e FERRITE_WEB_PASSWORD=change-me \
+  ferrite
+```
+
+Then open <http://localhost:13005>. There is a `docker-compose.yml` that does
+the same. Without `FERRITE_WEB_PASSWORD`, a temporary password is printed in
+the container log at each start.
+
+The web interface speaks plain HTTP. To reach it from outside your network,
+put a reverse proxy with TLS in front of it.
+
+## Building
+
+Rust 1.87 or newer.
+
+```sh
+cargo build --release                                      # everything (the desktop app needs Windows)
+cargo build --release -p ferrite-daemon -p ferrite-cli     # headless programs, any platform
+cargo test --workspace
+```
+
+## Configuration
+
+Everything lives in one file, `config.toml`, in the state directory:
+
+- Windows: `%APPDATA%\ferrite`
+- Linux: `$XDG_STATE_HOME/ferrite` (default `~/.local/state/ferrite`)
+- macOS: `~/Library/Application Support/ferrite`
+
+The Settings page and the web interface write it; editing it by hand is fine
+too, and changes are picked up while Ferrite runs. `FERRITE_STATE_DIR`,
+`FERRITE_DOWNLOAD_DIR` and `FERRITE_CONFIG` move things elsewhere. The daemon
+also honors `FERRITE_WEB_BIND`, `FERRITE_WEB_PORT` and `FERRITE_WEB_PASSWORD`.
+
+Default ports: 13003 (peers, TCP and UDP), 13004 (control, loopback only),
+13005 (web interface).
+
+## Scripts and AI agents
+
+A running Ferrite listens on a loopback control port, guarded by a token in
+its state directory:
+
+```sh
+ferrite-cli ctl status
+ferrite-cli ctl torrents.add source="magnet:?xt=urn:btih:..."
+ferrite-cli ctl settings.set key=speed.download_limit value=2048
+```
+
+`ferrite-cli mcp` is an MCP server on stdio that forwards to the same port:
+
+```sh
+claude mcp add ferrite -- ferrite-cli mcp
+# or, for the container:
+claude mcp add ferrite -- docker exec -i ferrite ferrite-cli mcp
+```
+
+Agents work behind guardrails: they cannot delete downloaded files unless you
+allow it (`agents.allow_delete_files`), and they cannot change the settings
+that would let them run programs or widen their own access.
+
+## Status
+
+Not there yet: protocol encryption, µTP, proxies, IP filtering, NAT-PMP,
+IPv6 DHT, a speed-limit schedule, categories and tags, RSS, per-torrent
+limits, and desktop apps for macOS and Linux.
+
+## Layout
+
+```
+crates/bencode   bencode parser and encoder
+crates/engine    the BitTorrent engine (session, peers, DHT, trackers, storage)
+crates/config    config.toml: one table of fields drives file, UI and API
+crates/api       control methods, control port, MCP server, web interface
+crates/ui        desktop UI as pure state -> scene
+crates/render    wgpu renderer for scenes
+apps/            cli, daemon, windows
+```
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT) at your option.

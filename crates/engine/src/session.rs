@@ -1,0 +1,801 @@
+//! The public face of the engine. A [`Session`] owns every torrent and is
+//! what UI frontends talk to; all methods are synchronous and non-blocking
+//! so they can be called straight from a native UI thread.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::net::TcpListener;
+use tokio::runtime::Handle;
+use tokio::time::timeout;
+
+use crate::bitfield::Bitfield;
+use crate::dht::{self, Dht};
+use crate::magnet::{self, Magnet, MagnetJob};
+use crate::metainfo::{InfoHash, Metainfo};
+use crate::torrent::{self, Control, Ctx, Resume, Torrent};
+use crate::wire::Handshake;
+use crate::settings::{Live, Settings};
+use crate::upnp::PortForward;
+use crate::{Error, hex, peer};
+
+#[derive(Debug, Clone)]
+pub struct SessionConfig {
+    /// Everything that can also be changed later with [`Session::apply_settings`].
+    pub settings: Settings,
+    /// TCP port for incoming peers (and UDP port for the DHT); 0 picks a free one.
+    pub listen_port: u16,
+    /// Where `.torrent` copies and resume data live. `None` disables
+    /// persistence (nothing survives a restart).
+    pub state_dir: Option<PathBuf>,
+    /// Take part in the mainline DHT (trackerless peer discovery).
+    pub dht: bool,
+    /// `host:port` nodes used to join the DHT.
+    pub dht_bootstrap: Vec<String>,
+}
+
+impl SessionConfig {
+    pub fn new(download_dir: impl Into<PathBuf>) -> Self {
+        SessionConfig {
+            settings: Settings::new(download_dir),
+            listen_port: 13003,
+            state_dir: None,
+            dht: true,
+            dht_bootstrap: dht::DEFAULT_BOOTSTRAP.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TorrentState {
+    /// A magnet link whose metadata is still being fetched from peers.
+    Metadata,
+    Checking,
+    Downloading,
+    Seeding,
+    /// Waiting for a free slot in the queue.
+    Queued,
+    Paused,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TorrentStatus {
+    pub info_hash: InfoHash,
+    pub name: String,
+    pub save_dir: PathBuf,
+    pub state: TorrentState,
+    pub error: Option<String>,
+    /// 0 until the metadata of a magnet link is known.
+    pub total_size: u64,
+    /// Verified bytes on disk.
+    pub completed: u64,
+    /// 0.0..=1.0. While checking, this is the progress of the check.
+    pub progress: f32,
+    pub down_rate: u64,
+    pub up_rate: u64,
+    /// Payload bytes transferred this session.
+    pub downloaded: u64,
+    pub uploaded: u64,
+    pub peers: usize,
+    pub seeds: usize,
+    pub eta: Option<Duration>,
+}
+
+/// One file of a torrent.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TorrentFile {
+    /// Relative to the torrent's save directory.
+    pub path: PathBuf,
+    pub length: u64,
+    /// Excluded from the download.
+    pub skipped: bool,
+}
+
+/// Choices made when adding a torrent; the defaults follow the settings.
+#[derive(Debug, Clone, Default)]
+pub struct AddOptions {
+    pub save_dir: Option<PathBuf>,
+    pub paused: Option<bool>,
+    /// Per file, in the torrent's order: true excludes it. Missing entries mean "download".
+    pub skip: Vec<bool>,
+}
+
+#[derive(Clone)]
+enum Entry {
+    Torrent(Arc<Torrent>),
+    Magnet(Arc<MagnetJob>),
+}
+
+impl Entry {
+    fn hash(&self) -> &InfoHash {
+        match self {
+            Entry::Torrent(t) => &t.meta.info_hash,
+            Entry::Magnet(m) => &m.magnet.info_hash,
+        }
+    }
+
+    fn control(&self) -> &tokio::sync::watch::Sender<Control> {
+        match self {
+            Entry::Torrent(t) => &t.control,
+            Entry::Magnet(m) => &m.control,
+        }
+    }
+}
+
+/// Where to move a torrent in the queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueMove {
+    Top,
+    Up,
+    Down,
+    Bottom,
+}
+
+struct Inner {
+    cfg: SessionConfig,
+    ctx: Arc<Ctx>,
+    rt: Handle,
+    /// In queue order.
+    torrents: Mutex<Vec<Entry>>,
+    stop: tokio::sync::watch::Sender<bool>,
+}
+
+#[derive(Clone)]
+pub struct Session {
+    inner: Arc<Inner>,
+}
+
+fn new_peer_id() -> [u8; 20] {
+    let mut id = *b"-FE0001-000000000000";
+    for b in &mut id[8..] {
+        *b = fastrand::alphanumeric() as u8;
+    }
+    id
+}
+
+impl Session {
+    /// Start a session on the given tokio runtime, restoring any torrents
+    /// persisted in `cfg.state_dir`.
+    pub fn new(cfg: SessionConfig, rt: Handle) -> Result<Session, Error> {
+        // Bind synchronously so the real port is known before any announce.
+        let (listener, udp) = bind_ports(cfg.listen_port, cfg.dht)?;
+        listener.set_nonblocking(true)?;
+        let port = listener.local_addr()?.port();
+        let udp_port = udp.as_ref().and_then(|s| s.local_addr().ok()).map(|a| a.port());
+
+        if let Some(dir) = &cfg.state_dir {
+            std::fs::create_dir_all(dir)?;
+        }
+        let http = reqwest::Client::builder()
+            .user_agent("ferrite/0.1")
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|e| Error::Tracker(e.to_string()))?;
+
+        let _runtime = rt.enter();
+        let dht = udp
+            .and_then(|sock| Dht::start(sock, cfg.dht_bootstrap.clone(), cfg.state_dir.clone()));
+
+        let ctx = Arc::new(Ctx {
+            peer_id: new_peer_id(),
+            port,
+            http,
+            live: Live::new(cfg.settings.clone()),
+            state_dir: cfg.state_dir.clone(),
+            dht,
+            port_forward: Mutex::new(PortForward::Off),
+        });
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let session = Session {
+            inner: Arc::new(Inner { cfg, ctx, rt: rt.clone(), torrents: Mutex::new(Vec::new()), stop }),
+        };
+        rt.spawn(accept_loop(session.inner.clone(), listener));
+        rt.spawn(crate::upnp::run(session.inner.ctx.clone(), udp_port, stopped.clone()));
+        session.load_persisted();
+        session.inner.requeue();
+        rt.spawn(queue_loop(Arc::downgrade(&session.inner), stopped));
+        Ok(session)
+    }
+
+    fn load_persisted(&self) {
+        let Some(dir) = &self.inner.cfg.state_dir else { return };
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+        paths.sort();
+        // Restore the queue order; anything unlisted goes last.
+        let order = std::fs::read_to_string(dir.join("queue.txt")).unwrap_or_default();
+        let order: Vec<&str> = order.lines().collect();
+        paths.sort_by_key(|p| {
+            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            order.iter().position(|h| *h == stem).unwrap_or(usize::MAX)
+        });
+        for path in paths {
+            let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("");
+            let Ok(bytes) = std::fs::read(&path) else { continue };
+            match ext {
+                "torrent" => {
+                    let Ok(meta) = Metainfo::from_bytes(&bytes) else { continue };
+                    let resume = std::fs::read(path.with_extension("resume"))
+                        .ok()
+                        .and_then(|b| Resume::decode(&b));
+                    let _ = self.add(meta, None, resume, Vec::new());
+                }
+                "magnet" => {
+                    // Reuses the resume format: save path, paused flag, and the URI.
+                    let Some(r) = Resume::decode(&bytes) else { continue };
+                    let uri = r.have.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+                    let Ok(magnet) = Magnet::parse(&uri) else { continue };
+                    let _ = self.add_magnet_job(magnet, r.save_dir, r.paused);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The port peers can reach us on.
+    pub fn listen_port(&self) -> u16 {
+        self.inner.ctx.port
+    }
+
+    /// Nodes in the DHT routing table; `None` if the DHT is off.
+    pub fn dht_nodes(&self) -> Option<usize> {
+        self.inner.ctx.dht.as_ref().map(Dht::node_count)
+    }
+
+    /// Default save location for new torrents.
+    pub fn download_dir(&self) -> PathBuf {
+        self.inner.ctx.live.settings.lock().unwrap().download_dir.clone()
+    }
+
+    pub fn settings(&self) -> Settings {
+        self.inner.ctx.live.settings.lock().unwrap().clone()
+    }
+
+    /// Change limits and defaults on the fly; running transfers adapt at once.
+    pub fn apply_settings(&self, settings: Settings) {
+        self.inner.ctx.live.apply(settings);
+        self.inner.requeue();
+    }
+
+    /// Open peer connections across all torrents.
+    pub fn connections(&self) -> usize {
+        self.inner.ctx.live.connections.load(Ordering::Relaxed)
+    }
+
+    pub fn add_torrent_file(&self, path: &Path, save_dir: Option<PathBuf>) -> Result<InfoHash, Error> {
+        self.add_torrent_bytes(&std::fs::read(path)?, save_dir)
+    }
+
+    /// Add a torrent from the contents of a `.torrent` file. Existing data in
+    /// the save directory is verified and reused.
+    pub fn add_torrent_bytes(&self, bytes: &[u8], save_dir: Option<PathBuf>) -> Result<InfoHash, Error> {
+        self.add_torrent_with(bytes, AddOptions { save_dir, ..AddOptions::default() })
+    }
+
+    /// Like [`Session::add_torrent_bytes`], with a choice of files and start state.
+    pub fn add_torrent_with(&self, bytes: &[u8], options: AddOptions) -> Result<InfoHash, Error> {
+        let meta = Metainfo::from_bytes(bytes)?;
+        self.add(meta, Some((bytes, options)), None, Vec::new())
+    }
+
+    /// The files of a torrent; empty while a magnet link has no metadata yet.
+    pub fn files(&self, hash: &InfoHash) -> Result<Vec<TorrentFile>, Error> {
+        let Entry::Torrent(t) = self.entry(hash)? else { return Ok(Vec::new()) };
+        let st = t.state.lock().unwrap();
+        Ok(t.meta
+            .files
+            .iter()
+            .zip(&st.skip)
+            .map(|(f, &skipped)| TorrentFile { path: f.path.clone(), length: f.length, skipped })
+            .collect())
+    }
+
+    /// Choose which files of a torrent to download (true = skip). Takes
+    /// effect immediately: a finished torrent resumes downloading if files
+    /// are added back.
+    pub fn set_skipped(&self, hash: &InfoHash, skip: &[bool]) -> Result<(), Error> {
+        let Entry::Torrent(t) = self.entry(hash)? else { return Err(Error::NotFound) };
+        let done = {
+            let mut st = t.state.lock().unwrap();
+            st.set_skip(&t.meta, skip);
+            st.is_done()
+        };
+        if !t.state.lock().unwrap().checking {
+            t.complete.send_replace(done);
+        }
+        t.save_resume(&self.inner.ctx);
+        Ok(())
+    }
+
+    /// Add a torrent by magnet link (or bare info-hash). It shows up at once
+    /// in [`TorrentState::Metadata`] and turns into a regular torrent when a
+    /// peer has supplied the metadata.
+    pub fn add_magnet(&self, uri: &str, save_dir: Option<PathBuf>) -> Result<InfoHash, Error> {
+        let magnet = Magnet::parse(uri)?;
+        let paused = self.settings().start_paused;
+        let save_dir = save_dir.unwrap_or_else(|| self.download_dir());
+        let hash = magnet.info_hash;
+        if let Some(dir) = &self.inner.ctx.state_dir {
+            let record =
+                Resume { save_dir: save_dir.clone(), paused, have: Some(uri.trim().as_bytes().to_vec()), uploaded: 0, seed_secs: 0, skip: Vec::new() };
+            std::fs::write(dir.join(format!("{}.magnet", hex(&hash))), record.encode())?;
+        }
+        self.add_magnet_job(magnet, save_dir, paused)
+    }
+
+    fn add_magnet_job(&self, magnet: Magnet, save_dir: PathBuf, paused: bool) -> Result<InfoHash, Error> {
+        let hash = magnet.info_hash;
+        let job = Arc::new(MagnetJob::new(magnet, save_dir, paused));
+        {
+            let mut torrents = self.inner.torrents.lock().unwrap();
+            if torrents.iter().any(|e| e.hash() == &hash) {
+                return Err(Error::Duplicate);
+            }
+            torrents.push(Entry::Magnet(job.clone()));
+        }
+        self.inner.queue_changed();
+        let session = self.clone();
+        self.inner.rt.spawn(async move {
+            if let Some((info, peers)) = magnet::run(job.clone(), session.inner.ctx.clone()).await {
+                session.promote(&job, &info, peers);
+            }
+        });
+        Ok(hash)
+    }
+
+    /// Metadata arrived: swap the magnet placeholder for a real torrent.
+    fn promote(&self, job: &Arc<MagnetJob>, info: &[u8], peers: Vec<SocketAddr>) {
+        let meta = match Metainfo::from_info_bytes(info, job.magnet.trackers.clone()) {
+            Ok(meta) => meta,
+            Err(e) => {
+                job.state.lock().unwrap().error = Some(e.to_string());
+                return;
+            }
+        };
+        let hash = meta.info_hash;
+        let bytes = meta.to_torrent_bytes();
+        let control = *job.control.borrow();
+        let mut torrents = self.inner.torrents.lock().unwrap();
+        // Gone if the user removed the magnet while we were fetching.
+        let Some(pos) = torrents.iter().position(|e| matches!(e, Entry::Magnet(m) if Arc::ptr_eq(m, job))) else {
+            return;
+        };
+        if let Some(dir) = &self.inner.ctx.state_dir {
+            let base = dir.join(hex(&hash));
+            if let Err(e) = std::fs::write(base.with_extension("torrent"), &bytes) {
+                job.state.lock().unwrap().error = Some(e.to_string());
+                return;
+            }
+            let _ = std::fs::remove_file(base.with_extension("magnet"));
+        }
+        let t = self.spawn_torrent(meta, job.save_dir.clone(), None, control == Control::Pause, 0, &[], peers);
+        // A queued magnet stays queued as a torrent.
+        if control == Control::Queued {
+            t.control.send_replace(Control::Queued);
+        }
+        torrents[pos] = Entry::Torrent(t);
+    }
+
+    fn spawn_torrent(
+        &self,
+        meta: Metainfo,
+        save_dir: PathBuf,
+        have: Option<Bitfield>,
+        paused: bool,
+        uploaded: u64,
+        skip: &[bool],
+        peers: Vec<SocketAddr>,
+    ) -> Arc<Torrent> {
+        let (t, need_check) = Torrent::new(meta, save_dir, have, paused, uploaded);
+        if skip.contains(&true) {
+            let done = {
+                let mut st = t.state.lock().unwrap();
+                st.set_skip(&t.meta, skip);
+                st.is_done()
+            };
+            t.complete.send_replace(done && !need_check);
+        }
+        t.state.lock().unwrap().add_candidates(peers);
+        let t = Arc::new(t);
+        self.inner.rt.spawn(torrent::run(t.clone(), self.inner.ctx.clone(), need_check));
+        t
+    }
+
+    /// `fresh` carries the raw file and save dir for a newly added torrent;
+    /// `resume` the persisted state of a restored one.
+    fn add(
+        &self,
+        meta: Metainfo,
+        fresh: Option<(&[u8], AddOptions)>,
+        resume: Option<Resume>,
+        peers: Vec<SocketAddr>,
+    ) -> Result<InfoHash, Error> {
+        let hash = meta.info_hash;
+        let mut torrents = self.inner.torrents.lock().unwrap();
+        if torrents.iter().any(|e| e.hash() == &hash) {
+            return Err(Error::Duplicate);
+        }
+        if let (Some((bytes, _)), Some(dir)) = (&fresh, &self.inner.ctx.state_dir) {
+            std::fs::write(dir.join(format!("{}.torrent", hex(&hash))), bytes)?;
+        }
+        let (save_dir, paused, have, uploaded, seed_secs, skip) = match (fresh, resume) {
+            (Some((_, o)), _) => (
+                o.save_dir.unwrap_or_else(|| self.download_dir()),
+                o.paused.unwrap_or_else(|| self.settings().start_paused),
+                None,
+                0,
+                0,
+                o.skip,
+            ),
+            (None, Some(r)) => {
+                let have = r.have.and_then(|b| Bitfield::from_bytes(&b, meta.piece_count()));
+                let skip = (0..meta.files.len()).map(|i| r.skip.contains(&i)).collect();
+                (r.save_dir, r.paused, have, r.uploaded, r.seed_secs, skip)
+            }
+            (None, None) => (self.download_dir(), false, None, 0, 0, Vec::new()),
+        };
+        let t = self.spawn_torrent(meta, save_dir, have, paused, uploaded, &skip, peers);
+        t.seed_secs.store(seed_secs, Ordering::Relaxed);
+        torrents.push(Entry::Torrent(t));
+        drop(torrents);
+        self.inner.queue_changed();
+        Ok(hash)
+    }
+
+    fn entry(&self, hash: &InfoHash) -> Result<Entry, Error> {
+        let torrents = self.inner.torrents.lock().unwrap();
+        torrents.iter().find(|e| e.hash() == hash).cloned().ok_or(Error::NotFound)
+    }
+
+    fn persist(&self, entry: &Entry) {
+        match entry {
+            Entry::Torrent(t) => t.save_resume(&self.inner.ctx),
+            // Keep the paused flag current, so a paused magnet stays paused
+            // across a restart.
+            Entry::Magnet(m) => {
+                let Some(dir) = &self.inner.ctx.state_dir else { return };
+                let path = dir.join(format!("{}.magnet", hex(&m.magnet.info_hash)));
+                let Some(mut record) = std::fs::read(&path).ok().and_then(|b| Resume::decode(&b)) else { return };
+                record.paused = *m.control.borrow() == Control::Pause;
+                let _ = std::fs::write(&path, record.encode());
+            }
+        }
+    }
+
+    pub fn pause(&self, hash: &InfoHash) -> Result<(), Error> {
+        let e = self.entry(hash)?;
+        e.control().send_replace(Control::Pause);
+        self.persist(&e);
+        self.inner.requeue();
+        Ok(())
+    }
+
+    pub fn resume(&self, hash: &InfoHash) -> Result<(), Error> {
+        let e = self.entry(hash)?;
+        match &e {
+            Entry::Torrent(t) => t.state.lock().unwrap().error = None,
+            Entry::Magnet(m) => m.state.lock().unwrap().error = None,
+        }
+        e.control().send_replace(Control::Run);
+        self.persist(&e);
+        self.inner.requeue();
+        Ok(())
+    }
+
+    /// Remove a torrent from the session, optionally deleting its data.
+    pub fn remove(&self, hash: &InfoHash, delete_files: bool) -> Result<(), Error> {
+        let entry = {
+            let mut torrents = self.inner.torrents.lock().unwrap();
+            let pos = torrents.iter().position(|e| e.hash() == hash).ok_or(Error::NotFound)?;
+            torrents.remove(pos)
+        };
+        if let Entry::Torrent(t) = &entry {
+            t.removed.store(true, Ordering::Relaxed);
+        }
+        entry.control().send_replace(Control::Stop);
+        self.inner.queue_changed();
+        if let Some(dir) = &self.inner.ctx.state_dir {
+            let base = dir.join(hex(hash));
+            for ext in ["torrent", "resume", "magnet"] {
+                let _ = std::fs::remove_file(base.with_extension(ext));
+            }
+        }
+        if let Entry::Torrent(t) = entry {
+            self.inner.rt.spawn(async move {
+                // Let peer tasks wind down so no write races the cleanup.
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    if delete_files {
+                        t.storage.delete_files();
+                    } else {
+                        t.storage.close();
+                    }
+                })
+                .await;
+            });
+        }
+        Ok(())
+    }
+
+    /// Manually offer a peer address to a torrent.
+    pub fn add_peer(&self, hash: &InfoHash, addr: SocketAddr) -> Result<(), Error> {
+        match self.entry(hash)? {
+            Entry::Torrent(t) => t.state.lock().unwrap().add_candidates([addr]),
+            Entry::Magnet(m) => m.add_candidates([addr]),
+        }
+        Ok(())
+    }
+
+    /// Snapshot of every torrent, in the order they were added.
+    pub fn torrents(&self) -> Vec<TorrentStatus> {
+        let torrents = self.inner.torrents.lock().unwrap().clone();
+        torrents.iter().map(status).collect()
+    }
+
+    pub fn status(&self, hash: &InfoHash) -> Result<TorrentStatus, Error> {
+        Ok(status(&self.entry(hash)?))
+    }
+
+    /// Stop all torrents and flush resume data. Trackers get a best-effort
+    /// "stopped"; give the runtime a moment before dropping it.
+    pub fn shutdown(&self) {
+        for e in self.inner.torrents.lock().unwrap().iter() {
+            self.persist(e);
+            e.control().send_replace(Control::Stop);
+        }
+        if let Some(dht) = &self.inner.ctx.dht {
+            dht.shutdown();
+        }
+        // Ends the queue manager and removes the port mapping.
+        self.inner.stop.send_replace(true);
+    }
+
+    /// Whether the router forwards the listening port (UPnP).
+    pub fn port_forward(&self) -> PortForward {
+        self.inner.ctx.port_forward.lock().unwrap().clone()
+    }
+
+    /// Move a torrent within the queue; the order decides who gets the
+    /// active slots when queueing is on.
+    pub fn move_in_queue(&self, hash: &InfoHash, to: QueueMove) -> Result<(), Error> {
+        {
+            let mut torrents = self.inner.torrents.lock().unwrap();
+            let pos = torrents.iter().position(|e| e.hash() == hash).ok_or(Error::NotFound)?;
+            let last = torrents.len() - 1;
+            let target = match to {
+                QueueMove::Top => 0,
+                QueueMove::Up => pos.saturating_sub(1),
+                QueueMove::Down => (pos + 1).min(last),
+                QueueMove::Bottom => last,
+            };
+            let e = torrents.remove(pos);
+            torrents.insert(target, e);
+        }
+        self.inner.queue_changed();
+        Ok(())
+    }
+}
+
+impl Inner {
+    /// The queue's membership or order changed: remember it and re-evaluate.
+    fn queue_changed(&self) {
+        if let Some(dir) = &self.ctx.state_dir {
+            let order: String = self.torrents.lock().unwrap().iter().map(|e| hex(e.hash()) + "\n").collect();
+            let path = dir.join("queue.txt");
+            let _ = if order.is_empty() { std::fs::remove_file(path) } else { std::fs::write(path, order) };
+        }
+        self.requeue();
+    }
+
+    /// Hand out the active slots in queue order: downloads first, then
+    /// seeds. Paused torrents are never touched.
+    fn requeue(&self) {
+        let (on, max_down, max_up, max_total) = {
+            let s = self.ctx.live.settings.lock().unwrap();
+            (s.queueing, s.max_active_downloads, s.max_active_uploads, s.max_active_torrents)
+        };
+        let room = |used: usize, max: usize| max == 0 || used < max;
+        let torrents = self.torrents.lock().unwrap();
+        let (mut down, mut up) = (0, 0);
+        for seeds in [false, true] {
+            for e in torrents.iter() {
+                if !matches!(*e.control().borrow(), Control::Run | Control::Queued) {
+                    continue;
+                }
+                let seeding = match e {
+                    Entry::Torrent(t) => {
+                        let st = t.state.lock().unwrap();
+                        st.is_done() && !st.checking
+                    }
+                    Entry::Magnet(_) => false,
+                };
+                if seeding != seeds {
+                    continue;
+                }
+                let run = !on || (room(down + up, max_total) && if seeds { room(up, max_up) } else { room(down, max_down) });
+                if run {
+                    *(if seeds { &mut up } else { &mut down }) += 1;
+                }
+                let want = if run { Control::Run } else { Control::Queued };
+                e.control().send_if_modified(|c| {
+                    let change = matches!(*c, Control::Run | Control::Queued) && *c != want;
+                    if change {
+                        *c = want;
+                    }
+                    change
+                });
+            }
+        }
+    }
+
+    fn find_torrent(&self, hash: &InfoHash) -> Option<Arc<Torrent>> {
+        self.torrents.lock().unwrap().iter().find_map(|e| match e {
+            Entry::Torrent(t) if &t.meta.info_hash == hash => Some(t.clone()),
+            _ => None,
+        })
+    }
+}
+
+fn status(entry: &Entry) -> TorrentStatus {
+    match entry {
+        Entry::Torrent(t) => torrent_status(t),
+        Entry::Magnet(m) => magnet_status(m),
+    }
+}
+
+fn magnet_status(m: &MagnetJob) -> TorrentStatus {
+    let st = m.state.lock().unwrap();
+    let state = if st.error.is_some() {
+        TorrentState::Error
+    } else if *m.control.borrow() == Control::Queued {
+        TorrentState::Queued
+    } else if *m.control.borrow() != Control::Run {
+        TorrentState::Paused
+    } else {
+        TorrentState::Metadata
+    };
+    TorrentStatus {
+        info_hash: m.magnet.info_hash,
+        name: m.magnet.name.clone().unwrap_or_else(|| hex(&m.magnet.info_hash)),
+        save_dir: m.save_dir.clone(),
+        state,
+        error: st.error.clone(),
+        total_size: 0,
+        completed: 0,
+        progress: 0.0,
+        down_rate: 0,
+        up_rate: 0,
+        downloaded: 0,
+        uploaded: 0,
+        peers: st.active,
+        seeds: 0,
+        eta: None,
+    }
+}
+
+fn torrent_status(t: &Torrent) -> TorrentStatus {
+    let control = *t.control.borrow();
+    let st = t.state.lock().unwrap();
+    // Sizes and progress cover the files selected for download.
+    let total = st.wanted_bytes;
+    let complete = st.is_done();
+    let state = if st.checking {
+        TorrentState::Checking
+    } else if st.error.is_some() {
+        TorrentState::Error
+    } else if control == Control::Queued {
+        TorrentState::Queued
+    } else if control != Control::Run {
+        TorrentState::Paused
+    } else if complete {
+        TorrentState::Seeding
+    } else {
+        TorrentState::Downloading
+    };
+    let progress = if st.checking {
+        st.checked as f32 / t.meta.piece_count() as f32
+    } else {
+        st.wanted_have as f32 / total as f32
+    };
+    let down_rate = t.down_rate.load(Ordering::Relaxed);
+    let eta = (state == TorrentState::Downloading && down_rate > 0)
+        .then(|| Duration::from_secs((total - st.wanted_have) / down_rate));
+    TorrentStatus {
+        info_hash: t.meta.info_hash,
+        name: t.meta.name.clone(),
+        save_dir: t.save_dir.clone(),
+        state,
+        error: st.error.clone(),
+        total_size: total,
+        completed: st.wanted_have,
+        progress,
+        down_rate,
+        up_rate: t.up_rate.load(Ordering::Relaxed),
+        downloaded: t.downloaded.load(Ordering::Relaxed),
+        uploaded: t.uploaded.load(Ordering::Relaxed),
+        peers: st.peers.len(),
+        seeds: st.peers.values().filter(|p| p.seed).count(),
+        eta,
+    }
+}
+
+/// Slots free up on their own (a download finishes, a seed hits its
+/// limit), so the queue is re-evaluated every second as well.
+async fn queue_loop(inner: std::sync::Weak<Inner>, mut stop: tokio::sync::watch::Receiver<bool>) {
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            _ = stop.changed() => return,
+        }
+        let Some(inner) = inner.upgrade() else { return };
+        inner.requeue();
+    }
+}
+
+async fn accept_loop(inner: Arc<Inner>, listener: std::net::TcpListener) {
+    let Ok(listener) = TcpListener::from_std(listener) else { return };
+    loop {
+        let Ok((mut stream, addr)) = listener.accept().await else {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            continue;
+        };
+        let inner = inner.clone();
+        tokio::spawn(async move {
+            let Ok(Ok(hs)) = timeout(Duration::from_secs(10), Handshake::read(&mut stream)).await
+            else {
+                return;
+            };
+            let Some(t) = inner.find_torrent(&hs.info_hash) else { return };
+            if hs.peer_id == inner.ctx.peer_id || *t.control.borrow() != Control::Run {
+                return;
+            }
+            {
+                let st = t.state.lock().unwrap();
+                if st.checking || !inner.ctx.live.has_room(st.peers.len()) {
+                    return;
+                }
+            }
+            use tokio::io::AsyncWriteExt;
+            let reply = Handshake::encode(&t.meta.info_hash, &inner.ctx.peer_id);
+            if stream.write_all(&reply).await.is_err() {
+                return;
+            }
+            peer::run_peer(t, inner.ctx.clone(), stream, addr, &hs, false).await;
+        });
+    }
+}
+
+/// Bind the peer listener and, with `want_udp`, the DHT socket on the same
+/// port number. A free TCP port says nothing about UDP (browsers hold plenty
+/// of ephemeral UDP ports), so a clash picks a new pair instead of silently
+/// running without the DHT. As a last resort the DHT gets a port of its own:
+/// announces carry the TCP port explicitly, so the two need not match.
+fn bind_ports(wanted: u16, want_udp: bool) -> std::io::Result<(std::net::TcpListener, Option<std::net::UdpSocket>)> {
+    use std::net::{TcpListener, UdpSocket};
+    let mut fallback = None;
+    for attempt in 0..16 {
+        let port = if attempt == 0 { wanted } else { 0 };
+        let listener = match TcpListener::bind(("0.0.0.0", port)) {
+            Ok(l) => l,
+            Err(_) if attempt == 0 && wanted != 0 => continue,
+            Err(e) => return Err(e),
+        };
+        if !want_udp {
+            return Ok((listener, None));
+        }
+        match UdpSocket::bind(("0.0.0.0", listener.local_addr()?.port())) {
+            Ok(udp) => return Ok((listener, Some(udp))),
+            // Keep the configured TCP port if only UDP is taken.
+            Err(_) if attempt == 0 && wanted != 0 => {
+                return Ok((listener, UdpSocket::bind(("0.0.0.0", 0)).ok()));
+            }
+            Err(_) => fallback = Some(listener),
+        }
+    }
+    let listener = fallback.ok_or_else(|| std::io::Error::other("no free port"))?;
+    Ok((listener, UdpSocket::bind(("0.0.0.0", 0)).ok()))
+}

@@ -1,0 +1,20 @@
+# docker compose up -d   →   http://localhost:13005
+services:
+  ferrite:
+    build: .
+    image: ferrite
+    container_name: ferrite
+    restart: unless-stopped
+    environment:
+      # Change this. Without it a temporary password is printed in the log.
+      FERRITE_WEB_PASSWORD: change-me
+    ports:
+      - "13005:13005"       # web interface
+      - "13003:13003"       # BitTorrent peers
+      - "13003:13003/udp"   # DHT
+    volumes:
+      - ferrite-config:/config
+      - ./downloads:/downloads
+
+volumes:
+  ferrite-config:
