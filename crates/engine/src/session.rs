@@ -154,6 +154,7 @@ struct Inner {
     stop: tokio::sync::watch::Sender<bool>,
     /// Where the DHT listens; usually, but not always, the TCP port.
     udp_port: Option<u16>,
+    listens_v6: bool,
 }
 
 #[derive(Clone)]
@@ -189,8 +190,10 @@ impl Session {
             .map_err(|e| Error::Tracker(e.to_string()))?;
 
         let _runtime = rt.enter();
-        let dht = udp
-            .and_then(|sock| Dht::start(sock, cfg.dht_bootstrap.clone(), cfg.state_dir.clone()));
+        // IPv6 is a bonus: without it everything works as before.
+        let (listener6, udp6) = bind_v6(port, udp_port);
+        let listens_v6 = listener6.is_some();
+        let dht = Dht::start(udp, udp6, cfg.dht_bootstrap.clone(), cfg.state_dir.clone());
 
         let ctx = Arc::new(Ctx {
             peer_id: new_peer_id(),
@@ -203,9 +206,12 @@ impl Session {
         });
         let (stop, stopped) = tokio::sync::watch::channel(false);
         let session = Session {
-            inner: Arc::new(Inner { cfg, ctx, rt: rt.clone(), torrents: Mutex::new(Vec::new()), stop, udp_port }),
+            inner: Arc::new(Inner { cfg, ctx, rt: rt.clone(), torrents: Mutex::new(Vec::new()), stop, udp_port, listens_v6 }),
         };
         rt.spawn(accept_loop(session.inner.clone(), listener));
+        if let Some(listener6) = listener6 {
+            rt.spawn(accept_loop(session.inner.clone(), listener6));
+        }
         rt.spawn(crate::upnp::run(session.inner.ctx.clone(), udp_port, stopped.clone()));
         session.inner.quiet_dht();
         session.load_persisted();
@@ -260,9 +266,19 @@ impl Session {
         self.inner.ctx.dht.as_ref().and(self.inner.udp_port)
     }
 
-    /// Nodes in the DHT routing table; `None` if the DHT is off.
+    /// Nodes in the DHT routing tables; `None` if the DHT is off.
     pub fn dht_nodes(&self) -> Option<usize> {
         self.inner.ctx.dht.as_ref().map(Dht::node_count)
+    }
+
+    /// How many of those are IPv6 nodes; `None` if the DHT has no IPv6 side.
+    pub fn dht_nodes_v6(&self) -> Option<usize> {
+        self.inner.ctx.dht.as_ref().and_then(Dht::node_count_v6)
+    }
+
+    /// Whether peers can also connect over IPv6.
+    pub fn listens_v6(&self) -> bool {
+        self.inner.listens_v6
     }
 
     /// Default save location for new torrents.
@@ -943,6 +959,34 @@ async fn accept_loop(inner: Arc<Inner>, listener: std::net::TcpListener) {
             peer::run_peer(t, inner.ctx.clone(), stream, addr, &hs, false).await;
         });
     }
+}
+
+/// IPv6 companions to the IPv4 sockets, on the same port numbers: a peer
+/// listener and, for the DHT, a UDP socket. Either may be missing, when
+/// the machine has no IPv6 or the port is taken there.
+fn bind_v6(tcp_port: u16, udp_port: Option<u16>) -> (Option<std::net::TcpListener>, Option<std::net::UdpSocket>) {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let bind = |kind: Type, protocol: Protocol, port: u16| -> std::io::Result<Socket> {
+        let sock = Socket::new(Domain::IPV6, kind, Some(protocol))?;
+        // IPv6 only, so that it does not collide with the IPv4 socket on
+        // systems where an IPv6 socket would otherwise take both.
+        sock.set_only_v6(true)?;
+        #[cfg(unix)]
+        if kind == Type::STREAM {
+            sock.set_reuse_address(true)?;
+        }
+        sock.bind(&SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)).into())?;
+        Ok(sock)
+    };
+    let tcp = bind(Type::STREAM, Protocol::TCP, tcp_port)
+        .and_then(|sock| {
+            sock.listen(1024)?;
+            sock.set_nonblocking(true)?;
+            Ok(std::net::TcpListener::from(sock))
+        })
+        .ok();
+    let udp = udp_port.and_then(|port| bind(Type::DGRAM, Protocol::UDP, port).ok()).map(std::net::UdpSocket::from);
+    (tcp, udp)
 }
 
 /// Bind the peer listener and, with `want_udp`, the DHT socket on the same

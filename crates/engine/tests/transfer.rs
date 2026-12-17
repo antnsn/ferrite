@@ -157,6 +157,48 @@ async fn magnet_via_dht() {
     assert!(!saved_magnet(state_dir.path()));
 }
 
+/// The same over IPv6 alone: the DHT nodes, the metadata and the data all
+/// travel over the IPv6 loopback address.
+#[tokio::test(flavor = "multi_thread")]
+async fn magnet_via_ipv6_dht() {
+    let seed_dir = tempfile::tempdir().unwrap();
+    let leech_dir = tempfile::tempdir().unwrap();
+    let router_dir = tempfile::tempdir().unwrap();
+    let data = random_bytes(300_077);
+    std::fs::write(seed_dir.path().join("six.bin"), &data).unwrap();
+    let torrent = create_torrent(&seed_dir.path().join("six.bin"), 32768, &[]).unwrap();
+    let rt = tokio::runtime::Handle::current();
+
+    let mut cfg = config(router_dir.path(), None);
+    cfg.dht = true;
+    cfg.dht_bootstrap = Vec::new();
+    let router = Session::new(cfg, rt.clone()).unwrap();
+    // Only an IPv6 node to start from, so the IPv4 side stays empty.
+    let bootstrap = vec![format!("[::1]:{}", router.dht_port().unwrap())];
+
+    let mut cfg = config(seed_dir.path(), None);
+    cfg.dht = true;
+    cfg.dht_bootstrap = bootstrap.clone();
+    let seeder = Session::new(cfg, rt.clone()).unwrap();
+    let mut cfg = config(leech_dir.path(), None);
+    cfg.dht = true;
+    cfg.dht_bootstrap = bootstrap;
+    let leecher = Session::new(cfg, rt).unwrap();
+    if router.dht_nodes_v6().is_none() || seeder.dht_nodes_v6().is_none() || leecher.dht_nodes_v6().is_none() || !seeder.listens_v6() {
+        eprintln!("skipped: no IPv6 here, or the port was taken on IPv6");
+        return;
+    }
+
+    let hash = seeder.add_torrent_bytes(&torrent, None).unwrap();
+    wait_for(&seeder, &hash, TorrentState::Seeding).await;
+    let uri = format!("magnet:?xt=urn:btih:{}", ferrite_engine::hex(&hash));
+    leecher.add_magnet(&uri, None).unwrap();
+    wait_for(&leecher, &hash, TorrentState::Seeding).await;
+    assert_eq!(std::fs::read(leech_dir.path().join("six.bin")).unwrap(), data);
+    assert!(leecher.dht_nodes_v6().unwrap() >= 1);
+    assert_eq!(leecher.dht_nodes(), leecher.dht_nodes_v6(), "no IPv4 nodes were involved");
+}
+
 fn saved_magnet(dir: &Path) -> bool {
     std::fs::read_dir(dir).unwrap().any(|e| e.unwrap().path().extension().is_some_and(|x| x == "magnet"))
 }

@@ -430,6 +430,7 @@ dependencies = [
  "num-bigint",
  "reqwest",
  "sha1",
+ "socket2",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

@@ -763,6 +763,8 @@ pub fn call_as(ctrl: &Controller, method: &str, params: &Value, access: Access) 
                 "listen_port": s.listen_port(),
                 "dht_port": s.dht_port(),
                 "dht_nodes": s.dht_nodes(),
+                "dht_nodes_v6": s.dht_nodes_v6(),
+                "ipv6": s.listens_v6(),
                 "connections": s.connections(),
                 "port_forwarding": match s.port_forward() {
                     PortForward::Off => json!({ "state": "off" }),

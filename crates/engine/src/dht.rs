@@ -1,10 +1,11 @@
-//! Mainline DHT node (BEP 5), IPv4.
+//! Mainline DHT node (BEP 5), on IPv4 and IPv6 (BEP 32).
 //!
-//! One actor task owns the UDP socket, routing table and all in-flight
-//! lookups; the rest of the engine talks to it through [`Dht`].
+//! The two address families are separate networks with a routing table
+//! each. One actor task per family owns its UDP socket, table and
+//! in-flight lookups; the rest of the engine talks to both through [`Dht`].
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -48,68 +49,110 @@ enum Cmd {
 
 #[derive(Clone)]
 pub(crate) struct Dht {
+    nets: Vec<Net>,
+}
+
+/// The node on one address family.
+#[derive(Clone)]
+struct Net {
+    v6: bool,
     tx: mpsc::UnboundedSender<Cmd>,
     nodes: Arc<AtomicUsize>,
     quiet: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Dht {
-    /// Start the node on an already bound socket. Must be called inside the runtime.
-    pub fn start(sock: std::net::UdpSocket, bootstrap: Vec<String>, state_dir: Option<PathBuf>) -> Option<Dht> {
-        sock.set_nonblocking(true).ok()?;
-        let sock = UdpSocket::from_std(sock).ok()?;
-        let (tx, rx) = mpsc::unbounded_channel();
-        let nodes = Arc::new(AtomicUsize::new(0));
-        let state_path = state_dir.map(|d| d.join("dht.dat"));
-        let mut actor = Actor::new(sock, nodes.clone(), state_path);
-        let quiet = actor.quiet.clone();
-
+    /// Start the node on already bound sockets, one per address family
+    /// that is available. Must be called inside the runtime.
+    pub fn start(
+        v4: Option<std::net::UdpSocket>,
+        v6: Option<std::net::UdpSocket>,
+        bootstrap: Vec<String>,
+        state_dir: Option<PathBuf>,
+    ) -> Option<Dht> {
         // Literal addresses are usable immediately; host names resolve in the background.
         let (literal, named): (Vec<_>, Vec<_>) =
             bootstrap.into_iter().partition(|s| s.parse::<SocketAddr>().is_ok());
-        actor.bootstrap = literal.iter().filter_map(|s| s.parse().ok()).collect();
+        let literal: Vec<SocketAddr> = literal.iter().filter_map(|s| s.parse().ok()).collect();
+
+        let mut nets = Vec::new();
+        for (sock, v6) in [(v4, false), (v6, true)] {
+            let Some(sock) = sock else { continue };
+            if sock.set_nonblocking(true).is_err() {
+                continue;
+            }
+            let Ok(sock) = UdpSocket::from_std(sock) else { continue };
+            let (tx, rx) = mpsc::unbounded_channel();
+            let nodes = Arc::new(AtomicUsize::new(0));
+            let state_path = state_dir.as_ref().map(|d| d.join(if v6 { "dht6.dat" } else { "dht.dat" }));
+            let mut actor = Actor::new(sock, v6, nodes.clone(), state_path);
+            actor.bootstrap = literal.iter().copied().filter(|a| a.is_ipv6() == v6).collect();
+            let quiet = actor.quiet.clone();
+            tokio::spawn(actor.run(rx));
+            nets.push(Net { v6, tx, nodes, quiet });
+        }
+        if nets.is_empty() {
+            return None;
+        }
         if !named.is_empty() {
-            let tx = tx.clone();
+            let nets = nets.clone();
             tokio::spawn(async move {
                 let mut addrs = Vec::new();
                 for host in named {
                     if let Ok(found) = tokio::net::lookup_host(host).await {
-                        addrs.extend(found.filter(SocketAddr::is_ipv4).take(2));
+                        addrs.extend(found);
                     }
                 }
-                let _ = tx.send(Cmd::Bootstrap(addrs));
+                for net in nets {
+                    let family = addrs.iter().copied().filter(|a| a.is_ipv6() == net.v6).take(8).collect();
+                    let _ = net.tx.send(Cmd::Bootstrap(family));
+                }
             });
         }
-        tokio::spawn(actor.run(rx));
-        Some(Dht { tx, nodes, quiet })
+        Some(Dht { nets })
     }
 
     pub fn add_node(&self, addr: SocketAddr) {
-        let _ = self.tx.send(Cmd::AddNode(addr));
+        let addr = plain(addr);
+        for net in self.nets.iter().filter(|n| n.v6 == addr.is_ipv6()) {
+            let _ = net.tx.send(Cmd::AddNode(addr));
+        }
     }
 
     /// Look up peers for `info_hash`; batches arrive on the returned channel,
     /// which closes when the lookup ends. With `announce_port`, we are also
     /// registered as a peer on the closest nodes.
     pub fn get_peers(&self, info_hash: Id, announce_port: Option<u16>) -> mpsc::UnboundedReceiver<Vec<SocketAddr>> {
+        // Both families feed the one channel; it closes when both are done.
         let (reply, rx) = mpsc::unbounded_channel();
-        let _ = self.tx.send(Cmd::GetPeers { info_hash, announce_port, reply });
+        for net in &self.nets {
+            let _ = net.tx.send(Cmd::GetPeers { info_hash, announce_port, reply: reply.clone() });
+        }
         rx
     }
 
     /// While quiet the node sends nothing at all: no queries and no
     /// answers. For when traffic must not bypass a proxy.
     pub fn set_quiet(&self, quiet: bool) {
-        self.quiet.store(quiet, Ordering::Relaxed);
+        for net in &self.nets {
+            net.quiet.store(quiet, Ordering::Relaxed);
+        }
     }
 
-    /// Nodes currently in the routing table.
+    /// Nodes currently in the routing tables, both families together.
     pub fn node_count(&self) -> usize {
-        self.nodes.load(Ordering::Relaxed)
+        self.nets.iter().map(|n| n.nodes.load(Ordering::Relaxed)).sum()
+    }
+
+    /// Nodes in the IPv6 routing table; `None` without IPv6.
+    pub fn node_count_v6(&self) -> Option<usize> {
+        self.nets.iter().find(|n| n.v6).map(|n| n.nodes.load(Ordering::Relaxed))
     }
 
     pub fn shutdown(&self) {
-        let _ = self.tx.send(Cmd::Shutdown);
+        for net in &self.nets {
+            let _ = net.tx.send(Cmd::Shutdown);
+        }
     }
 }
 
@@ -121,24 +164,48 @@ fn random_id() -> Id {
     std::array::from_fn(|_| fastrand::u8(..))
 }
 
-fn compact_node(id: &Id, addr: &SocketAddr, out: &mut Vec<u8>) {
-    if let SocketAddr::V4(v4) = addr {
-        out.extend_from_slice(id);
-        out.extend_from_slice(&v4.ip().octets());
-        out.extend_from_slice(&v4.port().to_be_bytes());
+/// An IPv4 address wrapped in IPv6 is that IPv4 address.
+fn plain(addr: SocketAddr) -> SocketAddr {
+    match addr.ip() {
+        IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or(addr, |v4| SocketAddr::new(v4.into(), addr.port())),
+        IpAddr::V4(_) => addr,
     }
 }
 
-fn parse_compact_nodes(b: &[u8]) -> impl Iterator<Item = (Id, SocketAddr)> + '_ {
-    b.chunks_exact(26).map(|c| {
+/// Address and port as they travel in messages: 6 bytes for IPv4, 18 for IPv6.
+fn compact_addr(addr: &SocketAddr, out: &mut Vec<u8>) {
+    match addr.ip() {
+        IpAddr::V4(ip) => out.extend_from_slice(&ip.octets()),
+        IpAddr::V6(ip) => out.extend_from_slice(&ip.octets()),
+    }
+    out.extend_from_slice(&addr.port().to_be_bytes());
+}
+
+fn parse_compact_addr(b: &[u8]) -> Option<SocketAddr> {
+    let (ip, port) = b.split_at(b.len().checked_sub(2)?);
+    let ip: IpAddr = match ip.len() {
+        4 => Ipv4Addr::from(<[u8; 4]>::try_from(ip).ok()?).into(),
+        16 => Ipv6Addr::from(<[u8; 16]>::try_from(ip).ok()?).into(),
+        _ => return None,
+    };
+    Some(SocketAddr::new(ip, u16::from_be_bytes([port[0], port[1]])))
+}
+
+fn compact_node(id: &Id, addr: &SocketAddr, out: &mut Vec<u8>) {
+    out.extend_from_slice(id);
+    compact_addr(addr, out);
+}
+
+/// Nodes as in a `nodes` (IPv4, 26 bytes each) or `nodes6` (38 bytes) value.
+fn parse_compact_nodes(b: &[u8], v6: bool) -> impl Iterator<Item = (Id, SocketAddr)> + '_ {
+    b.chunks_exact(if v6 { 38 } else { 26 }).filter_map(|c| {
         let id: Id = c[..20].try_into().unwrap();
-        let ip = Ipv4Addr::new(c[20], c[21], c[22], c[23]);
-        (id, SocketAddr::new(IpAddr::V4(ip), u16::from_be_bytes([c[24], c[25]])))
+        Some((id, parse_compact_addr(&c[20..])?))
     })
 }
 
 fn usable(addr: &SocketAddr) -> bool {
-    addr.is_ipv4() && addr.port() != 0 && !addr.ip().is_unspecified()
+    addr.port() != 0 && !addr.ip().is_unspecified()
 }
 
 struct Node {
@@ -196,6 +263,8 @@ struct Pending {
 
 struct Actor {
     sock: UdpSocket,
+    /// Which network this is: every address in it is of this family.
+    v6: bool,
     quiet: Arc<std::sync::atomic::AtomicBool>,
     id: Id,
     /// `buckets[i]` holds nodes sharing exactly `i` leading bits with our id.
@@ -218,9 +287,10 @@ fn dict(pairs: Vec<(&[u8], Value)>) -> Value {
 }
 
 impl Actor {
-    fn new(sock: UdpSocket, node_count: Arc<AtomicUsize>, state_path: Option<PathBuf>) -> Self {
+    fn new(sock: UdpSocket, v6: bool, node_count: Arc<AtomicUsize>, state_path: Option<PathBuf>) -> Self {
         let mut actor = Actor {
             sock,
+            v6,
             quiet: Arc::default(),
             id: random_id(),
             buckets: (0..160).map(|_| Vec::new()).collect(),
@@ -247,7 +317,8 @@ impl Actor {
             self.id = id;
         }
         if let Some(nodes) = v.get(b"nodes").and_then(Value::as_bytes) {
-            for (id, addr) in parse_compact_nodes(nodes) {
+            let v6 = self.v6;
+            for (id, addr) in parse_compact_nodes(nodes, v6) {
                 self.table_insert(id, addr);
             }
         }
@@ -278,14 +349,14 @@ impl Actor {
                 r = self.sock.recv_from(&mut buf) => {
                     // Windows reports ICMP port-unreachable as a recv error; ignore.
                     if let Ok((n, addr)) = r {
-                        if usable(&addr) {
+                        if usable(&addr) && addr.is_ipv6() == self.v6 {
                             self.on_packet(&buf[..n], addr);
                         }
                     }
                 }
                 cmd = rx.recv() => match cmd {
                     Some(Cmd::AddNode(addr)) => {
-                        if usable(&addr) {
+                        if usable(&addr) && addr.is_ipv6() == self.v6 {
                             self.query(addr, b"ping", vec![], None);
                         }
                     }
@@ -535,13 +606,15 @@ impl Actor {
         };
         self.table_insert(id, addr);
         let own = self.id;
+        let v6 = self.v6;
         if let Some(l) = lookup.and_then(|i| self.lookups.get_mut(&i)) {
             if let Some(n) = l.nodes.iter_mut().find(|n| n.addr == addr) {
                 n.id = id;
                 n.token = r.get(b"token").and_then(Value::as_bytes).map(<[u8]>::to_vec);
             }
-            if let Some(nodes) = r.get(b"nodes").and_then(Value::as_bytes) {
-                for (nid, naddr) in parse_compact_nodes(nodes) {
+            let key: &[u8] = if v6 { b"nodes6" } else { b"nodes" };
+            if let Some(nodes) = r.get(key).and_then(Value::as_bytes) {
+                for (nid, naddr) in parse_compact_nodes(nodes, v6) {
                     if nid != own {
                         l.add(nid, naddr);
                     }
@@ -550,9 +623,10 @@ impl Actor {
             l.sort();
             if let (Some(values), Some(reply)) = (r.get(b"values").and_then(Value::as_list), &l.reply) {
                 let mut peers = Vec::new();
-                for v in values.iter().filter_map(Value::as_bytes).filter(|b| b.len() == 6) {
-                    let ip = Ipv4Addr::new(v[0], v[1], v[2], v[3]);
-                    peers.push(SocketAddr::new(IpAddr::V4(ip), u16::from_be_bytes([v[4], v[5]])));
+                for peer in values.iter().filter_map(Value::as_bytes).filter_map(parse_compact_addr) {
+                    if peer.is_ipv6() == v6 && usable(&peer) {
+                        peers.push(peer);
+                    }
                 }
                 if !peers.is_empty() {
                     let _ = reply.send(peers);
@@ -565,8 +639,9 @@ impl Actor {
     fn token(&self, secret: u64, addr: &SocketAddr) -> Vec<u8> {
         let mut h = Sha1::new();
         h.update(secret.to_be_bytes());
-        if let IpAddr::V4(ip) = addr.ip() {
-            h.update(ip.octets());
+        match addr.ip() {
+            IpAddr::V4(ip) => h.update(ip.octets()),
+            IpAddr::V6(ip) => h.update(ip.octets()),
         }
         h.finalize()[..8].to_vec()
     }
@@ -585,28 +660,27 @@ impl Actor {
             }
             Value::Bytes(out)
         };
+        // Each family answers with its own kind of nodes.
+        let nodes_key: &[u8] = if self.v6 { b"nodes6" } else { b"nodes" };
 
         let reply: Option<Vec<(&[u8], Value)>> = match q {
             b"ping" => Some(vec![(b"id", me)]),
-            b"find_node" => arg_id(b"target").map(|t| vec![(b"id" as &[u8], me), (b"nodes", nodes_near(self, &t))]),
+            b"find_node" => arg_id(b"target").map(|t| vec![(b"id" as &[u8], me), (nodes_key, nodes_near(self, &t))]),
             b"get_peers" => arg_id(b"info_hash").map(|hash| {
                 let mut r: Vec<(&[u8], Value)> = vec![
                     (b"id", me),
                     (b"token", Value::Bytes(self.token(self.secrets[0], &addr))),
-                    (b"nodes", nodes_near(self, &hash)),
+                    (nodes_key, nodes_near(self, &hash)),
                 ];
                 if let Some(peers) = self.store.get(&hash) {
                     let values = peers
                         .iter()
                         .rev()
                         .take(50)
-                        .filter_map(|(p, _)| match p {
-                            SocketAddr::V4(v4) => {
-                                let mut b = v4.ip().octets().to_vec();
-                                b.extend_from_slice(&v4.port().to_be_bytes());
-                                Some(Value::Bytes(b))
-                            }
-                            _ => None,
+                        .map(|(p, _)| {
+                            let mut b = Vec::with_capacity(18);
+                            compact_addr(p, &mut b);
+                            Value::Bytes(b)
                         })
                         .collect();
                     r.push((b"values", Value::List(values)));

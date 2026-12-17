@@ -71,7 +71,7 @@ characters.
 
 | Method | Parameters | Result |
 | --- | --- | --- |
-| `status` | none | version, `listen_port`, `dht_nodes`, `connections`, `port_forwarding`, total rates, `alt_limits`, `ip_filter` (`enabled`, `ranges`, `refused`, `error`), `config_file` |
+| `status` | none | version, `listen_port`, `dht_nodes` (and how many of them are IPv6, `dht_nodes_v6`), `ipv6` (peers can connect over IPv6), `connections`, `port_forwarding`, total rates, `alt_limits`, `ip_filter` (`enabled`, `ranges`, `refused`, `error`), `config_file` |
 | `torrents.list` | `state`, `category`, `tag` (optional filters) | array of torrents, in queue order |
 | `torrents.get` | `hash` | one torrent |
 | `torrents.inspect` | `data_base64` (a `.torrent` file) | name, size, files, default save path; adds nothing |

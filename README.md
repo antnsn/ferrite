@@ -21,7 +21,8 @@ All three share the same engine, the same `config.toml` and the same control API
 
 ## Features
 
-- Torrent files and magnet links, DHT, peer exchange, HTTP and UDP trackers
+- Torrent files and magnet links, DHT over IPv4 and IPv6, peer exchange,
+  HTTP and UDP trackers
 - Choose which files to download and where, when adding or later
 - Queueing (maximum active downloads / uploads / torrents), in an order you control
 - Global speed limits with an alternative set that can follow a schedule,
