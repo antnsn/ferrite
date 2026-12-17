@@ -10,6 +10,7 @@
 pub mod cross_seed;
 pub mod mcp;
 mod policy;
+pub mod rss;
 pub mod server;
 mod qbit;
 pub mod web;
@@ -40,6 +41,7 @@ pub struct Controller {
     labels: Mutex<Labels>,
     auto: Mutex<cross_seed::Auto>,
     filter: Mutex<policy::FilterState>,
+    rss: Mutex<rss::Rss>,
     /// What the speed schedule last asked for; `None` until it has been consulted.
     scheduled: Mutex<Option<bool>>,
 }
@@ -223,6 +225,7 @@ impl Controller {
     pub fn new(session: Session, config: Config, path: PathBuf) -> Controller {
         let stamp = stamp_of(&path);
         let labels = session.state_dir().map(|d| Labels::load(&d.join(LABELS_FILE))).unwrap_or_default();
+        let feeds = session.state_dir().map(|d| rss::Rss::load(&d.join(rss::FILE))).unwrap_or_default();
         let ctrl = Controller {
             session,
             config: Mutex::new(config),
@@ -233,6 +236,7 @@ impl Controller {
             labels: Mutex::new(labels),
             auto: Mutex::new(cross_seed::Auto::default()),
             filter: Mutex::default(),
+            rss: Mutex::new(feeds),
             scheduled: Mutex::new(None),
         };
         ctrl.apply_limits();
@@ -967,6 +971,19 @@ pub fn call_as(ctrl: &Controller, method: &str, params: &Value, access: Access) 
             ctrl.cross_seed(&hash, &bytes)
         }
         "cross_seed.history" => Ok(Value::Array(ctrl.cross_seed_history())),
+        "rss.list" => Ok(ctrl.rss_json()),
+        "rss.add_feed" => {
+            ctrl.rss_add_feed(str_param(params, "url")?, params.get("name").and_then(Value::as_str))?;
+            // Read it right away, so the caller sees whether it works.
+            let url = str_param(params, "url")?.trim();
+            let _ = ctrl.rss_refresh(Some(url));
+            Ok(ctrl.rss_json())
+        }
+        "rss.remove_feed" => ctrl.rss_remove_feed(str_param(params, "url")?).map(|()| ctrl.rss_json()),
+        "rss.refresh" => ctrl.rss_refresh(params.get("url").and_then(Value::as_str)),
+        "rss.set_rule" => ctrl.rss_set_rule(params),
+        "rss.remove_rule" => ctrl.rss_remove_rule(str_param(params, "name")?).map(|()| ctrl.rss_json()),
+        "rss.download" => ctrl.rss_download(str_param(params, "feed")?, str_param(params, "id")?),
         "torrents.find_cross_seeds" => {
             let hash = find_hash(&s.torrents(), str_param(params, "hash")?)?;
             ctrl.cross_seed_search(&hash)
@@ -1362,6 +1379,114 @@ mod tests {
             }
         });
         addr
+    }
+
+    /// A stand-in site: `/feed` serves whatever `feed` holds at the moment,
+    /// `/dl/<name>` the torrent of that name.
+    async fn fake_feed(feed: std::sync::Arc<Mutex<String>>, torrents: Vec<(&'static str, Vec<u8>)>) -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { return };
+                let (feed, torrents) = (feed.clone(), torrents.clone());
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let path = request.split_whitespace().nth(1).unwrap_or("");
+                    let body: Vec<u8> = match path.strip_prefix("/dl/") {
+                        Some(name) => torrents.iter().find(|(n, _)| *n == name).map(|(_, t)| t.clone()).unwrap_or_default(),
+                        None if path == "/feed" => feed.lock().unwrap().clone().into_bytes(),
+                        None => Vec::new(),
+                    };
+                    let status = if body.is_empty() { "404 Not Found" } else { "200 OK" };
+                    let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rss_feeds_and_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = std::sync::Arc::new(controller(dir.path()));
+        // The calls block on HTTP, so they run where blocking is allowed.
+        let rpc = |method: &'static str, params: Value| {
+            let c = c.clone();
+            async move { tokio::task::spawn_blocking(move || call(&c, method, &params)).await.unwrap() }
+        };
+        let torrent = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, name.repeat(5000)).unwrap();
+            ferrite_engine::create_torrent(&path, 32768, &[]).unwrap()
+        };
+        let feed = std::sync::Arc::new(Mutex::new(String::new()));
+        let addr = fake_feed(feed.clone(), vec![("b.torrent", torrent("b.bin")), ("d.torrent", torrent("d.bin"))]).await;
+        let item = |title: &str, file: &str| format!("<item><title>{title}</title><guid>{title}</guid><enclosure url=\"http://{addr}/dl/{file}\"/></item>");
+        let publish = |items: &[String]| *feed.lock().unwrap() = format!("<rss><channel><title>Releases</title>{}</channel></rss>", items.concat());
+        let url = format!("http://{addr}/feed");
+
+        assert!(rpc("rss.add_feed", json!({ "url": "ftp://nope" })).await.is_err());
+        // Something that is not a feed is added, and says what is wrong.
+        let listed = rpc("rss.add_feed", json!({ "url": format!("http://{addr}/nothing") })).await.unwrap();
+        assert_eq!(listed["feeds"][0]["error"], "HTTP 404");
+        rpc("rss.remove_feed", json!({ "url": format!("http://{addr}/nothing") })).await.unwrap();
+
+        // What is in a feed when it is added is listed, not downloaded.
+        rpc("rss.set_rule", json!({ "name": "show", "must_contain": "show 1080p", "must_not_contain": "cam", "category": "tv", "tags": "rss, auto", "paused": true })).await.unwrap();
+        publish(&[item("Show S01E01 1080p", "b.torrent")]);
+        let listed = rpc("rss.add_feed", json!({ "url": url })).await.unwrap();
+        assert!(rpc("rss.add_feed", json!({ "url": url })).await.is_err(), "the same feed twice");
+        let f = &listed["feeds"][0];
+        assert_eq!((&f["name"], &f["error"], f["items"].as_array().unwrap().len()), (&json!("Releases"), &json!(null), 1));
+        assert!(c.session.torrents().is_empty());
+        assert!(rpc("rss.set_rule", json!({ "name": "show", "feeds": "http://unknown/feed" })).await.is_err());
+        let rule = rpc("rss.set_rule", json!({ "name": "show", "feeds": [url] })).await.unwrap();
+        assert_eq!((&rule["must_contain"], &rule["paused"], &rule["tags"]), (&json!("show 1080p"), &json!(true), &json!(["rss", "auto"])), "other fields are kept");
+
+        // New items are matched against the rules.
+        publish(&[item("Other thing", "d.torrent"), item("Show S01E02 CAM 1080p", "missing.torrent"), item("Show S01E02 1080p", "gone.torrent"), item("Show S01E01 1080p", "b.torrent")]);
+        assert_eq!(rpc("rss.refresh", json!({})).await.unwrap(), json!({ "feeds": 1, "added": 0 }), "its torrent cannot be fetched");
+        let listed = rpc("rss.list", json!({})).await.unwrap();
+        let items = listed["feeds"][0]["items"].as_array().unwrap();
+        assert_eq!((items.len(), &items[2]["error"]), (4, &json!("HTTP 404")));
+        assert!(items[1]["error"].is_null() && items[1]["added"].is_null(), "excluded by the rule: {listed}");
+
+        publish(&[item("Show S01E03 1080p", "b.torrent"), item("Other thing", "d.torrent")]);
+        assert_eq!(rpc("rss.refresh", json!({ "url": url })).await.unwrap(), json!({ "feeds": 1, "added": 1 }));
+        let all = c.session.torrents();
+        assert_eq!((all.len(), all[0].name.as_str(), all[0].state), (1, "b.bin", TorrentState::Paused));
+        let t = call(&c, "torrents.list", &json!({})).unwrap();
+        assert_eq!((&t[0]["category"], &t[0]["tags"]), (&json!("tv"), &json!(["auto", "rss"])));
+        assert_eq!(rpc("rss.refresh", json!({})).await.unwrap()["added"], 0, "nothing is added twice");
+
+        // Anything listed can be added by hand, without a rule.
+        let got = rpc("rss.download", json!({ "feed": url, "id": "Other thing" })).await.unwrap();
+        assert_eq!(got["hash"].as_str().unwrap().len(), 40);
+        assert_eq!(c.session.torrents().len(), 2);
+        assert_eq!(rpc("rss.download", json!({ "feed": url, "id": "Other thing" })).await.unwrap_err(), "already in the list");
+        assert!(rpc("rss.download", json!({ "feed": url, "id": "gone" })).await.is_err());
+
+        // With automatic downloads off, feeds are only read.
+        c.set("rss.auto_download", "false").unwrap();
+        publish(&[item("Show S01E04 1080p", "d.torrent")]);
+        assert_eq!(rpc("rss.refresh", json!({})).await.unwrap()["added"], 0);
+
+        // Feeds, rules and what has been seen survive a restart.
+        let saved = rss::Rss::load(&dir.path().join("state").join(rss::FILE));
+        let saved = serde_json::to_value(saved.json_for_tests()).unwrap();
+        assert_eq!((&saved["feeds"][0]["url"], &saved["rules"][0]["name"]), (&json!(url), &json!("show")));
+        assert_eq!(saved["feeds"][0]["items"][0]["title"], "Show S01E04 1080p");
+
+        rpc("rss.remove_feed", json!({ "url": url })).await.unwrap();
+        let listed = rpc("rss.remove_rule", json!({ "name": "show" })).await.unwrap();
+        assert_eq!(listed, json!({ "feeds": [], "rules": [] }));
+        assert!(rpc("rss.remove_rule", json!({ "name": "show" })).await.is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -23,7 +23,23 @@ pub struct Config {
     pub interface: Interface,
     pub agents: Agents,
     pub cross_seed: CrossSeed,
+    pub rss: Rss,
     pub web: Web,
+}
+
+/// RSS feeds; the feeds and rules themselves live in `rss.json`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Rss {
+    pub enabled: bool,
+    pub refresh_minutes: u32,
+    pub auto_download: bool,
+}
+
+impl Default for Rss {
+    fn default() -> Self {
+        Rss { enabled: true, refresh_minutes: 30, auto_download: true }
+    }
 }
 
 /// Seeding existing data for other torrents of the same release.
@@ -341,7 +357,7 @@ impl Field {
 }
 
 /// Sections in display order: (id in the file, title).
-pub const SECTIONS: [(&str, &str); 9] = [
+pub const SECTIONS: [(&str, &str); 10] = [
     ("downloads", "Downloads"),
     ("connection", "Connection"),
     ("proxy", "Proxy"),
@@ -350,6 +366,7 @@ pub const SECTIONS: [(&str, &str); 9] = [
     ("interface", "Interface"),
     ("agents", "Agents & automation"),
     ("cross_seed", "Cross-seeding"),
+    ("rss", "RSS"),
     ("web", "Web interface"),
 ];
 
@@ -412,6 +429,9 @@ pub const FIELDS: &[Field] = &[
     Field { key: "cross_seed.link_dir", label: "Folder for links", help: "When a cross-seeded torrent names its files differently, hard links to the existing files are made here. Must be on the same volume as the data.", kind: Kind::Path, restart: false, user_only: false },
     Field { key: "cross_seed.indexers", label: "Indexers", help: "Torznab URLs to search for the same release on other trackers, separated by commas. In Prowlarr: the indexer's Torznab feed with its API key, e.g. http://prowlarr:9696/1/api?apikey=...", kind: Kind::Text, restart: false, user_only: true },
     Field { key: "cross_seed.on_complete", label: "Search when a download completes", help: "Look for the same release on the indexers and seed it there too. Every match is verified against your data before it starts.", kind: Kind::Bool, restart: false, user_only: false },
+    Field { key: "rss.enabled", label: "Read RSS feeds", help: "Fetch the feeds you have added, on the interval below.", kind: Kind::Bool, restart: false, user_only: false },
+    Field { key: "rss.refresh_minutes", label: "Refresh interval", help: "How often the feeds are read.", kind: Kind::Int { min: 5, max: 1440, unit: "min", zero: None }, restart: false, user_only: false },
+    Field { key: "rss.auto_download", label: "Download what the rules match", help: "Add new feed items that match a download rule. Off: feeds are only listed.", kind: Kind::Bool, restart: false, user_only: false },
     Field { key: "web.enabled", label: "Web interface", help: "Control Ferrite from a browser; needs a password. The headless daemon always serves it.", kind: Kind::Bool, restart: true, user_only: true },
     Field { key: "web.bind", label: "Listen address", help: "127.0.0.1 for this computer only, 0.0.0.0 for the whole network.", kind: Kind::Text, restart: true, user_only: true },
     Field { key: "web.port", label: "Web port", help: "Port of the web interface.", kind: Kind::Int { min: 1, max: 65535, unit: "", zero: None }, restart: true, user_only: true },

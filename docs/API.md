@@ -86,6 +86,13 @@ characters.
 | `torrents.cross_seed` | `hash` (a complete torrent) and the other `.torrent` as `source` (path) or `data_base64` | the new torrent: `{hash, name, mode, save_path}`; see [CROSS-SEED.md](CROSS-SEED.md) |
 | `torrents.find_cross_seeds` | `hash` (a complete torrent) | `{name, indexers, added, results}`; searches the configured indexers, may take a while |
 | `cross_seed.history` | none | results of the automatic searches |
+| `rss.list` | none | `{feeds: [{url, name, fetched, error, items: [{id, title, link, published, added, error}]}], rules}` |
+| `rss.add_feed` | `url`, optional `name` | adds the feed and reads it once; returns as `rss.list` |
+| `rss.remove_feed` | `url` | returns as `rss.list` |
+| `rss.refresh` | optional `url` | reads the feeds now: `{feeds, added}` |
+| `rss.set_rule` | `name`, optional `enabled`, `must_contain`, `must_not_contain`, `feeds`, `category`, `save_path`, `tags`, `paused` | creates the rule or changes the given fields; returns the rule |
+| `rss.remove_rule` | `name` | returns as `rss.list` |
+| `rss.download` | `feed` (its url), `id` | adds one listed item by hand: `{hash}` |
 | `torrents.recheck` | `hash`, `hashes` or `all: true` | `{affected}`; the data is hashed again |
 | `torrents.set_location` | `hash`, `hashes` or `all: true`; `path` | `{affected, path}`; the files are moved in the background |
 | `tags.list` | none | array of tags |
@@ -143,6 +150,20 @@ limits in KiB/s. What happens at a seeding limit is the setting
 With `downloads.incomplete_path_enabled` on, a new torrent downloads in
 `downloads.incomplete_path` and is moved when complete. Until then
 `save_path` is where it will end up and `download_path` where it is now.
+
+RSS feeds are read every `rss.refresh_minutes` while `rss.enabled` is on.
+A rule adds a new item when its title has every word of `must_contain`
+(`a b | c` is a and b, or c; `*` and `?` are wildcards; case is ignored;
+empty matches everything), nothing in `must_not_contain` matches, and the
+item comes from one of the rule's `feeds` (empty: any feed). The torrent
+gets the rule's category, tags and save path, and starts paused if the
+rule says so. Rules only see items that arrive after a feed was first
+read, so adding a feed or a rule never starts a batch of old downloads;
+`rss.download` adds any listed item. An item is either a magnet link or
+the address of a `.torrent` (the enclosure, where the feed has one).
+Feeds, rules and the ids already seen are kept in `rss.json` in the
+state directory. Turn `rss.auto_download` off to list feeds without
+downloading.
 
 The IP filter and the speed schedule are plain settings (`settings.set`):
 

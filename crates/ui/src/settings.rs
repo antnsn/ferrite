@@ -26,7 +26,7 @@ mod icon {
     pub const BACK: char = '\u{E72B}';
     pub const FOLDER: char = '\u{E8B7}';
     pub const COPY: char = '\u{E8C8}';
-    pub const SECTIONS: [char; 9] = ['\u{E896}', '\u{E774}', '\u{E8AB}', '\u{EC4A}', '\u{E72D}', '\u{E790}', '\u{E99A}', '\u{E71B}', '\u{EB41}'];
+    pub const SECTIONS: [char; 10] = ['\u{E896}', '\u{E774}', '\u{E8AB}', '\u{EC4A}', '\u{E72D}', '\u{E790}', '\u{E99A}', '\u{E71B}', '\u{E8F1}', '\u{EB41}'];
 }
 
 #[derive(Clone, PartialEq, Debug)]

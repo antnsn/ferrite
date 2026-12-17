@@ -182,6 +182,15 @@ td.c-tags { max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-s
 .pair .field, .quad .field { width: 100%; }
 .inline { display: flex; gap: 8px; } .inline .field { flex: 1; min-width: 0; }
 .labels { display: grid; grid-template-columns: minmax(90px, 1fr) 2fr 110px 120px auto; gap: 6px 10px; align-items: center; }
+.feeds { display: grid; grid-template-columns: minmax(120px, 1fr) 2fr auto; gap: 6px 10px; align-items: center; }
+.rules { display: grid; grid-template-columns: auto minmax(80px, 1fr) 1.5fr 1.2fr 110px 110px auto; gap: 6px 10px; align-items: center; }
+.rules .field { width: 100%; min-width: 0; }
+.feeds .path, .rules .path, .item .path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.items { max-height: 260px; overflow-y: auto; border: 1px solid var(--line); border-radius: var(--radius); }
+.item { display: flex; gap: 12px; align-items: center; padding: 6px 10px; border-bottom: 1px solid var(--line); }
+.item:last-child { border-bottom: 0; } .item .path { flex: 1; min-width: 0; } .item .btn { height: 26px; }
+.bad { color: var(--red); } .item .bad { max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
+.inline.grow { flex: 1; }
 .labels .field { width: 100%; min-width: 0; } .labels .path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tags { display: flex; flex-wrap: wrap; gap: 6px; }
 .tag { display: inline-flex; align-items: center; gap: 6px; padding: 3px 4px 3px 10px; border-radius: 12px; background: var(--raised); border: 1px solid var(--line); font-size: 12.5px; }
@@ -190,7 +199,7 @@ td.c-tags { max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-s
 dialog h3 { margin: 6px 0 0; font-size: 13px; }
 .s-moving::before, .s-moving i { background: var(--amber); }
 @media (max-width: 1300px) { .c-tags { display: none; } }
-@media (max-width: 640px) { .quad { grid-template-columns: 1fr 1fr; } .labels { grid-template-columns: 1fr 1fr; } .field.pick { max-width: 130px; } }
+@media (max-width: 640px) { .quad { grid-template-columns: 1fr 1fr; } .labels { grid-template-columns: 1fr 1fr; } .rules { grid-template-columns: auto 1fr 1fr; } .feeds { grid-template-columns: 1fr 1fr auto; } .field.pick { max-width: 130px; } }
 /* Motion: short, only on state changes, and off when the system asks. */
 .btn, .chip, .field, .tag button { transition: border-color .12s ease-out, background-color .12s ease-out, color .12s ease-out; }
 .bar i { transition: width .4s linear; }

@@ -159,6 +159,7 @@ function showMain() {
     tool('＋', 'Add', () => showAdd(), 'primary'),
     h('div', { class: 'sep' }), ui.resume, ui.pause, ui.files, ui.top, ui.bottom, ui.remove,
     h('div', { class: 'spacer' }), search,
+    tool('⌁', 'RSS', () => showFeeds(), 'ghost'),
     tool('#', 'Labels', () => showLabels(), 'ghost'),
     tool('⚙', 'Settings', () => showSettings(), 'ghost'),
     tool('⎋', 'Sign out', async () => { await fetch('/api/logout', { method: 'POST' }); showLogin(); }, 'ghost'));
@@ -623,8 +624,80 @@ async function showLabels() {
 
 const SECTION_TITLES = {
   downloads: 'Downloads', connection: 'Connection', proxy: 'Proxy', speed: 'Speed', bittorrent: 'BitTorrent',
-  agents: 'Agents & automation', cross_seed: 'Cross-seeding', web: 'Web interface',
+  agents: 'Agents & automation', cross_seed: 'Cross-seeding', rss: 'RSS', web: 'Web interface',
 };
+
+async function showFeeds() {
+  let rss = await act('rss.list');
+  if (!rss) return;
+  let shown = rss.feeds[0] ? rss.feeds[0].url : null;
+  const body = h('div', { class: 'col' });
+  const again = async (result) => { if (result) { rss = (await act('rss.list')) || rss; draw(); } return !!result; };
+  const draw = () => {
+    if (!rss.feeds.some((f) => f.url === shown)) shown = rss.feeds[0] ? rss.feeds[0].url : null;
+    const feed = rss.feeds.find((f) => f.url === shown);
+    const ruleField = (r, key, placeholder, label) => h('input', { class: 'field', type: 'text', value: Array.isArray(r[key]) ? r[key].join(', ') : r[key],
+      placeholder, 'aria-label': label + ' for ' + r.name, autocomplete: 'off',
+      onchange: (e) => again(act('rss.set_rule', { name: r.name, [key]: e.target.value.trim() })) });
+    body.replaceChildren(
+      h('h3', {}, 'Feeds'),
+      rss.feeds.length ? h('div', { class: 'feeds' }, rss.feeds.map((f) => [
+        h('span', { class: 'path', title: f.url }, f.name),
+        h('span', { class: 'path ' + (f.error ? 'bad' : 'dim'), title: f.error || '' },
+          f.error || (f.fetched ? `${f.items.length} item${f.items.length === 1 ? '' : 's'}` : 'Not read yet')),
+        h('button', { class: 'btn ghost danger', type: 'button', title: 'Remove ' + f.name,
+          onclick: () => again(act('rss.remove_feed', { url: f.url })) }, '✕'),
+      ])) : h('div', { class: 'dim' }, 'No feeds yet.'),
+      h('div', { class: 'inline' },
+        adder('Feed address (https://…)', (url) => act('rss.add_feed', { url })),
+        h('button', { class: 'btn', type: 'button', disabled: !rss.feeds.length, onclick: async (e) => {
+          e.target.disabled = true;
+          await again(await act('rss.refresh'));
+          refresh();
+        } }, 'Read now')),
+
+      h('h3', {}, 'Download rules'),
+      rss.rules.length ? h('div', { class: 'rules' },
+        h('span', {}), h('span', { class: 'caption' }, 'Name'), h('span', { class: 'caption' }, 'Title must contain'),
+        h('span', { class: 'caption' }, 'Must not contain'), h('span', { class: 'caption' }, 'Category'), h('span', { class: 'caption' }, 'Tags'), h('span', {}),
+        rss.rules.map((r) => [
+          h('input', { type: 'checkbox', checked: r.enabled, 'aria-label': 'Use the rule ' + r.name,
+            onchange: (e) => again(act('rss.set_rule', { name: r.name, enabled: e.target.checked })) }),
+          h('span', { class: 'path', title: r.name }, r.name),
+          ruleField(r, 'must_contain', 'Anything', 'Title must contain'),
+          ruleField(r, 'must_not_contain', 'Nothing', 'Title must not contain'),
+          ruleField(r, 'category', 'None', 'Category'),
+          ruleField(r, 'tags', 'None', 'Tags'),
+          h('button', { class: 'btn ghost danger', type: 'button', title: 'Remove ' + r.name,
+            onclick: () => again(act('rss.remove_rule', { name: r.name })) }, '✕'),
+        ])) : h('div', { class: 'dim' }, 'No rules yet.'),
+      h('div', { class: 'caption' }, 'A rule adds new items whose title has every word: "show 1080p | show 720p" means show and 1080p, or show and 720p. ' +
+        '* and ? stand for any text and any one character. Rules look at items that arrive after the feed was first read; older ones can be added below.'),
+      adder('New rule', (name) => act('rss.set_rule', { name })),
+
+      h('h3', {}, 'Items'),
+      rss.feeds.length > 1 ? h('select', { class: 'field pick', 'aria-label': 'Feed', onchange: (e) => { shown = e.target.value; draw(); } },
+        rss.feeds.map((f) => h('option', { value: f.url, selected: f.url === shown }, f.name))) : null,
+      feed && feed.items.length ? h('div', { class: 'items' }, feed.items.map((item) => h('div', { class: 'item' },
+        h('span', { class: 'path', title: item.title }, item.title),
+        item.error ? h('span', { class: 'bad', title: item.error }, item.error) : null,
+        item.added ? h('span', { class: 'dim' }, 'Added')
+          : h('button', { class: 'btn', type: 'button', onclick: async (e) => {
+            e.target.disabled = true;
+            const done = await act('rss.download', { feed: feed.url, id: item.id });
+            await again(true);
+            if (done) refresh();
+          } }, 'Add')))) : h('div', { class: 'dim' }, feed ? 'Nothing in this feed yet.' : 'Add a feed to see its items.'));
+  };
+  const adder = (placeholder, add) => {
+    const input = h('input', { class: 'field', type: 'text', placeholder, 'aria-label': placeholder, autocomplete: 'off' });
+    const go = async () => { const text = input.value.trim(); if (text) await again(await add(text)); };
+    input.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); go(); } };
+    return h('div', { class: 'inline grow' }, input, h('button', { class: 'btn', type: 'button', onclick: go }, 'Add'));
+  };
+  draw();
+  dialog('RSS', [body], (close) => [h('button', { class: 'btn primary', type: 'button', onclick: close }, 'Done')], true);
+}
 
 async function showSettings() {
   const list = await act('settings.list');

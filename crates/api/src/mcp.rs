@@ -37,7 +37,7 @@ fn target_schema() -> Value {
     })
 }
 
-const TOOLS: [Tool; 19] = [
+const TOOLS: [Tool; 22] = [
     Tool {
         name: "ferrite_status",
         method: "status",
@@ -221,6 +221,36 @@ const TOOLS: [Tool; 19] = [
         method: "torrents.find_cross_seeds",
         description: "Search the indexers the user has configured (cross_seed.indexers) for other torrents of the same release as a complete torrent, and cross-seed the ones whose files match. Returns what was found, added and skipped. May take up to a minute.",
         schema: || json!({ "type": "object", "properties": { "hash": { "type": "string" } }, "required": ["hash"] }),
+        read_only: false,
+        destructive: false,
+    },
+    Tool {
+        name: "list_feeds",
+        method: "rss.list",
+        description: "The RSS feeds with their current items (id, title, link, and the torrent an item became or why adding it failed), and the download rules.",
+        schema: || json!({ "type": "object", "properties": {} }),
+        read_only: true,
+        destructive: false,
+    },
+    Tool {
+        name: "add_feed",
+        method: "rss.add_feed",
+        description: "Add an RSS or Atom feed by its http(s) address and read it. Nothing in it is downloaded at this point: rules apply to items that arrive later. Returns the feeds and rules; a feed that could not be read has an error.",
+        schema: || json!({ "type": "object", "properties": { "url": { "type": "string" }, "name": { "type": "string", "description": "Shown instead of the feed's own title." } }, "required": ["url"] }),
+        read_only: false,
+        destructive: false,
+    },
+    Tool {
+        name: "set_feed_rule",
+        method: "rss.set_rule",
+        description: "Create a download rule for RSS items, or change the given fields of the rule with that name. A new item is added when its title has every word of must_contain ('a b | c' means a and b, or c; * and ? are wildcards; empty matches everything) and matches nothing in must_not_contain. Check must_contain carefully: a loose rule downloads a lot.",
+        schema: || json!({ "type": "object", "properties": {
+            "name": { "type": "string" }, "enabled": { "type": "boolean" },
+            "must_contain": { "type": "string" }, "must_not_contain": { "type": "string" },
+            "feeds": { "type": "array", "items": { "type": "string" }, "description": "Feed addresses the rule looks at; empty for every feed." },
+            "category": { "type": "string" }, "save_path": { "type": "string" },
+            "tags": { "type": "array", "items": { "type": "string" } }, "paused": { "type": "boolean", "description": "Add matches paused." }
+        }, "required": ["name"] }),
         read_only: false,
         destructive: false,
     },

@@ -91,7 +91,7 @@ fn main() {
     }
 
     // The settings page: one shot per section, alternating themes.
-    for section in 0..9 {
+    for section in 0..10 {
         let theme = if section == 5 { Theme::light() } else { Theme::dark() };
         let mut view = View::new(theme);
         view.resize(w, h);

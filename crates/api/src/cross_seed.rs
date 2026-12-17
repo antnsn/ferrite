@@ -308,6 +308,18 @@ impl Controller {
     /// Start the thread that searches for cross-seeds of newly completed
     /// torrents. It ends when the controller is dropped.
     pub fn start_background(self: &std::sync::Arc<Self>) {
+        // The feeds have a thread of their own, so that a slow indexer
+        // does not hold them up, nor they it.
+        let weak = std::sync::Arc::downgrade(self);
+        let _ = std::thread::Builder::new().name("ferrite-rss".into()).spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                let Some(ctrl) = weak.upgrade() else { return };
+                if ctrl.rss_due() {
+                    let _ = ctrl.rss_refresh(None);
+                }
+            }
+        });
         let weak = std::sync::Arc::downgrade(self);
         let _ = std::thread::Builder::new().name("ferrite-cross-seed".into()).spawn(move || {
             loop {
@@ -361,14 +373,14 @@ pub struct Release {
     pub info_hash: Option<String>,
 }
 
-fn unescape(text: &str) -> String {
+pub(crate) fn unescape(text: &str) -> String {
     let text = text.trim();
     let text = text.strip_prefix("<![CDATA[").and_then(|t| t.strip_suffix("]]>")).unwrap_or(text);
     text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
 }
 
 /// The text of the first `<name>…</name>` in `xml`.
-fn element<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
+pub(crate) fn element<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
     let open = format!("<{name}");
     let mut from = 0;
     loop {
@@ -386,7 +398,7 @@ fn element<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
 }
 
 /// The value of `attr="…"` inside the first tag that contains `marker`.
-fn attribute(xml: &str, marker: &str, attr: &str) -> Option<String> {
+pub(crate) fn attribute(xml: &str, marker: &str, attr: &str) -> Option<String> {
     let at = xml.find(marker)?;
     let start = xml[..=at].rfind('<')?;
     let tag = &xml[start..start + xml[start..].find('>')?];
@@ -441,6 +453,40 @@ const MAX_TORRENT_BYTES: usize = 16 << 20;
 /// How many results of one indexer are looked at.
 const MAX_CANDIDATES: usize = 8;
 
+/// Blocking HTTP downloads of feeds and `.torrent` files. It has a runtime
+/// of its own, so it works on any thread that is free to block.
+pub(crate) struct Fetcher {
+    rt: tokio::runtime::Runtime,
+    http: reqwest::Client,
+}
+
+impl Fetcher {
+    pub fn new() -> Result<Fetcher, String> {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+        let http = reqwest::Client::builder()
+            .user_agent(concat!("ferrite/", env!("CARGO_PKG_VERSION")))
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .map_err(|e| e.to_string())?;
+        Ok(Fetcher { rt, http })
+    }
+
+    /// The body at `url`. Errors never include the URL, which may carry a key.
+    pub fn get(&self, url: &str) -> Result<Vec<u8>, String> {
+        self.rt.block_on(async {
+            let res = self.http.get(url).send().await.map_err(|e| e.without_url().to_string())?;
+            if !res.status().is_success() {
+                return Err(format!("HTTP {}", res.status().as_u16()));
+            }
+            let bytes = res.bytes().await.map_err(|e| e.without_url().to_string())?;
+            if bytes.len() > MAX_TORRENT_BYTES {
+                return Err("the response is too large".to_string());
+            }
+            Ok(bytes.to_vec())
+        })
+    }
+}
+
 impl Controller {
     /// Ask every configured indexer for other torrents of the same release
     /// as `source` and cross-seed the ones whose files match. Blocks while
@@ -454,28 +500,8 @@ impl Controller {
         if status.total_size == 0 || status.completed != status.total_size {
             return Err("the torrent must be complete before it can be cross-seeded".into());
         }
-        // A runtime of its own, so a search can run on any thread that is
-        // free to block.
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
-        let http = reqwest::Client::builder()
-            .user_agent(concat!("ferrite/", env!("CARGO_PKG_VERSION")))
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .map_err(|e| e.to_string())?;
-        let get = |url: String| {
-            let http = http.clone();
-            rt.block_on(async move {
-                let res = http.get(&url).send().await.map_err(|e| e.without_url().to_string())?;
-                if !res.status().is_success() {
-                    return Err(format!("HTTP {}", res.status().as_u16()));
-                }
-                let bytes = res.bytes().await.map_err(|e| e.without_url().to_string())?;
-                if bytes.len() > MAX_TORRENT_BYTES {
-                    return Err("the response is too large".to_string());
-                }
-                Ok(bytes.to_vec())
-            })
-        };
+        let fetcher = Fetcher::new()?;
+        let get = |url: String| fetcher.get(&url);
 
         let mut report = Vec::new();
         let mut added = 0;
