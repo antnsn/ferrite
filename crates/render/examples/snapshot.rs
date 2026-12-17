@@ -91,8 +91,8 @@ fn main() {
     }
 
     // The settings page: one shot per section, alternating themes.
-    for section in 0..8 {
-        let theme = if section == 4 { Theme::light() } else { Theme::dark() };
+    for section in 0..9 {
+        let theme = if section == 5 { Theme::light() } else { Theme::dark() };
         let mut view = View::new(theme);
         view.resize(w, h);
         view.set_data(sample(), Some(312), 13003);
@@ -102,7 +102,7 @@ fn main() {
         let nav = (100.0, 52.0 + 40.0 + section as f32 * 34.0 + 16.0);
         view.mouse_down(nav.0, nav.1, MouseButton::Left, Modifiers::default(), false);
         view.mouse_up(nav.0, nav.1);
-        if section == 2 {
+        if section == 3 {
             // Start editing the first field.
             view.mouse_down(940.0, 52.0 + 64.0 + 33.0, MouseButton::Left, Modifiers::default(), false);
             view.mouse_up(940.0, 52.0 + 64.0 + 33.0);

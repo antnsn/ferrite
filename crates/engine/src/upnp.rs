@@ -1,6 +1,7 @@
 //! UPnP port forwarding (IGD): find the router with SSDP, read its device
 //! description and ask its WAN connection service to forward our listening
-//! port. Everything here talks to the local network only.
+//! port. Routers without UPnP are asked with NAT-PMP instead. Everything
+//! here talks to the local network only.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -33,8 +34,9 @@ pub enum PortForward {
     Off,
     Searching,
     /// The router forwards the listening port to us.
-    Mapped { external_ip: Option<IpAddr> },
-    /// No UPnP router answered, or it refused; retried periodically.
+    /// `method` is "UPnP" or "NAT-PMP".
+    Mapped { external_ip: Option<IpAddr>, method: &'static str },
+    /// No router answered, or it refused; retried periodically.
     Failed(String),
 }
 
@@ -254,15 +256,22 @@ fn escape(s: &str) -> String {
 pub(crate) async fn run(ctx: Arc<Ctx>, udp_port: Option<u16>, mut stop: watch::Receiver<bool>) {
     let set = |status: PortForward| *ctx.port_forward.lock().unwrap() = status;
     let mut gateway: Option<Gateway> = None;
+    // The router NAT-PMP worked with, while that is what holds the mapping.
+    let mut pmp: Option<SocketAddr> = None;
     let mut mapped = false;
     let mut next_try = Instant::now();
     loop {
-        let enabled = ctx.live.upnp.load(Ordering::Relaxed) && !*stop.borrow();
+        // A forwarded port invites connections that bypass the proxy.
+        let enabled = ctx.live.upnp.load(Ordering::Relaxed) && !ctx.live.proxy_only() && !*stop.borrow();
         if enabled && Instant::now() >= next_try {
             if !mapped {
                 set(PortForward::Searching);
             }
-            let result = async {
+            let upnp = async {
+                // Stay with NAT-PMP once it is what works here.
+                if pmp.is_some() {
+                    return Err(String::new());
+                }
                 let gw = match &gateway {
                     Some(gw) => gw.clone(),
                     None => Gateway::discover(&ctx.http).await?,
@@ -276,19 +285,35 @@ pub(crate) async fn run(ctx: Arc<Ctx>, udp_port: Option<u16>, mut stop: watch::R
                 Ok::<_, String>((gw, external_ip))
             }
             .await;
-            match result {
+            match upnp {
                 Ok((gw, external_ip)) => {
                     gateway = Some(gw);
                     mapped = true;
                     next_try = Instant::now() + RENEW;
-                    set(PortForward::Mapped { external_ip });
+                    set(PortForward::Mapped { external_ip, method: "UPnP" });
                 }
-                Err(e) => {
+                Err(upnp_error) => {
                     // The router may have changed; look for it afresh next time.
                     gateway = None;
-                    mapped = false;
-                    next_try = Instant::now() + RETRY;
-                    set(PortForward::Failed(e));
+                    let candidates = match pmp {
+                        Some(known) => vec![known],
+                        None => crate::natpmp::gateways().into_iter().map(|ip| SocketAddr::new(ip.into(), crate::natpmp::PORT)).collect(),
+                    };
+                    match map_with_natpmp(&candidates, ctx.port, udp_port).await {
+                        Ok((router, external_ip)) => {
+                            pmp = Some(router);
+                            mapped = true;
+                            next_try = Instant::now() + RENEW;
+                            set(PortForward::Mapped { external_ip, method: "NAT-PMP" });
+                        }
+                        Err(pmp_error) => {
+                            pmp = None;
+                            mapped = false;
+                            next_try = Instant::now() + RETRY;
+                            let upnp_error = if upnp_error.is_empty() { String::new() } else { format!("{upnp_error}; ") };
+                            set(PortForward::Failed(format!("{upnp_error}NAT-PMP: {pmp_error}")));
+                        }
+                    }
                 }
             }
         }
@@ -297,6 +322,12 @@ pub(crate) async fn run(ctx: Arc<Ctx>, udp_port: Option<u16>, mut stop: watch::R
                 let _ = gw.delete_mapping(&ctx.http, "TCP", ctx.port).await;
                 if let Some(udp) = udp_port {
                     let _ = gw.delete_mapping(&ctx.http, "UDP", udp).await;
+                }
+            }
+            if let (true, Some(router)) = (mapped, pmp.take()) {
+                let _ = crate::natpmp::delete_mapping(router, true, ctx.port).await;
+                if let Some(udp) = udp_port {
+                    let _ = crate::natpmp::delete_mapping(router, false, udp).await;
                 }
             }
             mapped = false;
@@ -315,6 +346,24 @@ pub(crate) async fn run(ctx: Arc<Ctx>, udp_port: Option<u16>, mut stop: watch::R
             }
         }
     }
+}
+
+/// Ask each candidate router in turn to forward the ports with NAT-PMP.
+async fn map_with_natpmp(candidates: &[SocketAddr], port: u16, udp_port: Option<u16>) -> Result<(SocketAddr, Option<IpAddr>), String> {
+    let mut last = "no router found".to_string();
+    for &router in candidates {
+        match crate::natpmp::add_mapping(router, true, port, LEASE_SECS).await {
+            Ok(()) => {
+                if let Some(udp) = udp_port {
+                    // As with UPnP: the DHT works without it, just less well.
+                    let _ = crate::natpmp::add_mapping(router, false, udp, LEASE_SECS).await;
+                }
+                return Ok((router, crate::natpmp::external_ip(router).await.ok()));
+            }
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
 }
 
 #[cfg(test)]

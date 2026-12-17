@@ -153,6 +153,18 @@ The IP filter and the speed schedule are plain settings (`settings.set`):
 | `speed.use_alt_limits` | The alternative limits are in force. |
 | `speed.schedule_enabled`, `speed.schedule_from`, `speed.schedule_to`, `speed.schedule_days` | Switch `use_alt_limits` on at `from` and off at `to` (local time, `HH:MM`; a period may cross midnight), on `daily`, `weekdays` or `weekends`. The switch happens at the boundary only, so a change made by hand holds until the next one. |
 
+The proxy (`proxy.kind` `none`, `socks5` or `http`; `proxy.host`,
+`proxy.port`, `proxy.username`, `proxy.password`) carries HTTP tracker
+requests, and peer connections while `proxy.peers` is on. The DHT and UDP
+trackers cannot go through it; with `proxy.only` they are switched off,
+together with incoming connections and port forwarding, so that nothing
+bypasses the proxy. All `proxy.*` settings are user-only: a client that
+could change them could point the traffic, and the password, somewhere
+else. The password is never returned by `settings.get`.
+
+`connection.upnp` forwards the listening port with UPnP and, when no UPnP
+router answers, NAT-PMP; `status.port_forwarding.method` says which.
+
 A blocked address is refused both ways, and a connected peer is dropped
 within a second of its address being blocked. `status` reports the number
 of ranges in force, the connections refused, and `error` if the file could

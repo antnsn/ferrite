@@ -48,6 +48,17 @@ pub(crate) struct Ctx {
     pub port_forward: Mutex<crate::upnp::PortForward>,
 }
 
+impl Ctx {
+    /// Announce to a tracker, by way of the proxy if one is set.
+    pub async fn announce(&self, url: &str, params: &tracker::AnnounceParams) -> Result<tracker::AnnounceResponse, crate::Error> {
+        if self.live.proxy_only() && url.starts_with("udp://") {
+            return Err(crate::Error::Tracker("UDP trackers are off while everything must go through the proxy".into()));
+        }
+        let http = self.live.tracker_http(&self.http).map_err(crate::Error::Tracker)?;
+        tracker::announce(&http, url, params).await
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PieceStatus {
     Missing,
@@ -689,7 +700,7 @@ async fn tracker_loop(t: Arc<Torrent>, ctx: Arc<Ctx>, url: String) {
         }
 
         let params = t.announce_params(&ctx, event);
-        let res = timeout(Duration::from_secs(45), tracker::announce(&ctx.http, &url, &params)).await;
+        let res = timeout(Duration::from_secs(45), ctx.announce(&url, &params)).await;
         let wait = match res {
             Ok(Ok(resp)) => {
                 announced = true;
@@ -714,7 +725,7 @@ async fn tracker_loop(t: Arc<Torrent>, ctx: Arc<Ctx>, url: String) {
                         let params = t.announce_params(&ctx, Event::Stopped);
                         let _ = timeout(
                             Duration::from_secs(5),
-                            tracker::announce(&ctx.http, &url, &params),
+                            ctx.announce(&url, &params),
                         )
                         .await;
                         announced = false;

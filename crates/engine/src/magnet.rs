@@ -10,14 +10,13 @@ use std::time::Duration;
 use ferrite_bencode::Value;
 use sha1::{Digest, Sha1};
 use tokio::io::AsyncWriteExt;
-use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 
 use crate::dht::Dht;
 use crate::metainfo::InfoHash;
 use crate::torrent::{Control, Ctx};
-use crate::tracker::{self, AnnounceParams, Event};
+use crate::tracker::{AnnounceParams, Event};
 use crate::wire::{Handshake, Message};
 use crate::{BLOCK_SIZE, Error};
 
@@ -129,10 +128,11 @@ impl Magnet {
 
 /// Connect to one peer and download the whole info dictionary from it.
 /// Returns it only if it hashes to `info_hash`.
-async fn fetch_metadata(addr: SocketAddr, info_hash: InfoHash, peer_id: [u8; 20]) -> Option<Vec<u8>> {
+async fn fetch_metadata(ctx: &Ctx, addr: SocketAddr, info_hash: InfoHash) -> Option<Vec<u8>> {
+    let peer_id = ctx.peer_id;
     const UT_METADATA: u8 = 1;
     let exchange = async {
-        let mut s = timeout(Duration::from_secs(8), TcpStream::connect(addr)).await.ok()?.ok()?;
+        let mut s = timeout(Duration::from_secs(8), ctx.live.dial(addr)).await.ok()?.ok()?;
         s.write_all(&Handshake::encode(&info_hash, &peer_id)).await.ok()?;
         let hs = Handshake::read(&mut s).await.ok()?;
         if hs.info_hash != info_hash || !hs.supports_extensions() {
@@ -239,7 +239,7 @@ async fn tracker_discovery(job: Arc<MagnetJob>, ctx: Arc<Ctx>, url: String) {
             left: 1 << 30, // size unknown; anything non-zero marks us a leecher
             event,
         };
-        let res = timeout(Duration::from_secs(45), tracker::announce(&ctx.http, &url, &params)).await;
+        let res = timeout(Duration::from_secs(45), ctx.announce(&url, &params)).await;
         let wait = match res {
             Ok(Ok(resp)) => {
                 event = Event::None;
@@ -296,7 +296,7 @@ pub(crate) async fn run(job: Arc<MagnetJob>, ctx: Arc<Ctx>) -> Option<(Vec<u8>, 
                     st.active += 1;
                     let (job, ctx, done) = (job.clone(), ctx.clone(), done_tx.clone());
                     tokio::spawn(async move {
-                        let got = fetch_metadata(addr, job.magnet.info_hash, ctx.peer_id).await;
+                        let got = fetch_metadata(&ctx, addr, job.magnet.info_hash).await;
                         {
                             let mut st = job.state.lock().unwrap();
                             st.active -= 1;

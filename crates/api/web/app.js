@@ -255,7 +255,7 @@ function render() {
 
   const s = state.status;
   if (s) {
-    const fwd = { mapped: 'forwarded (UPnP)', searching: 'looking for router…', failed: 'not forwarded', off: null }[s.port_forwarding.state];
+    const fwd = { mapped: `forwarded (${s.port_forwarding.method})`, searching: 'looking for router…', failed: 'not forwarded', off: null }[s.port_forwarding.state];
     ui.foot.replaceChildren(
       h('span', { class: 'rate down' }, rate(s.download_rate) || '0 B/s'),
       h('span', { class: 'rate up' }, rate(s.upload_rate) || '0 B/s'),
@@ -622,7 +622,7 @@ async function showLabels() {
 }
 
 const SECTION_TITLES = {
-  downloads: 'Downloads', connection: 'Connection', speed: 'Speed', bittorrent: 'BitTorrent',
+  downloads: 'Downloads', connection: 'Connection', proxy: 'Proxy', speed: 'Speed', bittorrent: 'BitTorrent',
   agents: 'Agents & automation', cross_seed: 'Cross-seeding', web: 'Web interface',
 };
 

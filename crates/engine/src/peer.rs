@@ -44,7 +44,7 @@ pub(crate) async fn connect_outgoing(t: Arc<Torrent>, ctx: Arc<Ctx>, addr: Socke
         if ctx.live.refuse(addr.ip()) {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         }
-        let mut stream = TcpStream::connect(addr).await?;
+        let mut stream = ctx.live.dial(addr).await?;
         stream.write_all(&Handshake::encode(&t.meta.info_hash, &ctx.peer_id)).await?;
         let hs = Handshake::read(&mut stream).await?;
         Ok::<_, std::io::Error>((stream, hs))

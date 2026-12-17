@@ -525,3 +525,198 @@ async fn ip_filter_refuses_peers() {
     })
     .await;
 }
+
+/// A stand-in proxy speaking SOCKS5 and HTTP (CONNECT, and plain requests
+/// with an absolute URL). Records the port of everything it connects to.
+/// `auth` is (user, password, base64 of "user:password").
+async fn fake_proxy(auth: Option<(&'static str, &'static str, &'static str)>) -> (SocketAddr, std::sync::Arc<std::sync::Mutex<Vec<u16>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn handshake(c: &mut TcpStream, auth: Option<(&str, &str, &str)>) -> Option<(TcpStream, Vec<u8>)> {
+        let first = c.read_u8().await.ok()?;
+        if first == 5 {
+            let mut methods = vec![0; c.read_u8().await.ok()? as usize];
+            c.read_exact(&mut methods).await.ok()?;
+            if let Some((user, password, _)) = auth {
+                if !methods.contains(&2) {
+                    c.write_all(&[5, 0xff]).await.ok()?;
+                    return None;
+                }
+                c.write_all(&[5, 2]).await.ok()?;
+                let mut head = [0u8; 2];
+                c.read_exact(&mut head).await.ok()?;
+                let mut got_user = vec![0; head[1] as usize];
+                c.read_exact(&mut got_user).await.ok()?;
+                let mut got_password = vec![0; c.read_u8().await.ok()? as usize];
+                c.read_exact(&mut got_password).await.ok()?;
+                let ok = got_user == user.as_bytes() && got_password == password.as_bytes();
+                c.write_all(&[1, if ok { 0 } else { 1 }]).await.ok()?;
+                if !ok {
+                    return None;
+                }
+            } else {
+                c.write_all(&[5, 0]).await.ok()?;
+            }
+            let mut head = [0u8; 4];
+            c.read_exact(&mut head).await.ok()?;
+            let host = match head[3] {
+                1 => {
+                    let mut ip = [0u8; 4];
+                    c.read_exact(&mut ip).await.ok()?;
+                    std::net::Ipv4Addr::from(ip).to_string()
+                }
+                3 => {
+                    let mut name = vec![0; c.read_u8().await.ok()? as usize];
+                    c.read_exact(&mut name).await.ok()?;
+                    String::from_utf8(name).ok()?
+                }
+                _ => return None,
+            };
+            let port = c.read_u16().await.ok()?;
+            let upstream = TcpStream::connect((host.as_str(), port)).await.ok()?;
+            c.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.ok()?;
+            return Some((upstream, Vec::new()));
+        }
+        let mut head = vec![first];
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(c.read_u8().await.ok()?);
+        }
+        let text = String::from_utf8_lossy(&head).to_string();
+        if let Some((_, _, basic)) = auth {
+            if !text.contains(&format!("Basic {basic}\r\n")) {
+                c.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n").await.ok()?;
+                return None;
+            }
+        }
+        let mut parts = text.lines().next()?.split_whitespace();
+        let (method, target) = (parts.next()?, parts.next()?);
+        if method == "CONNECT" {
+            let upstream = TcpStream::connect(target).await.ok()?;
+            c.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await.ok()?;
+            Some((upstream, Vec::new()))
+        } else {
+            let host = target.strip_prefix("http://")?.split('/').next()?;
+            Some((TcpStream::connect(host).await.ok()?, head))
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let targets = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = targets.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut client, _)) = listener.accept().await else { return };
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let Some((mut upstream, pending)) = handshake(&mut client, auth).await else { return };
+                seen.lock().unwrap().push(upstream.peer_addr().unwrap().port());
+                if upstream.write_all(&pending).await.is_ok() {
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                }
+            });
+        }
+    });
+    (addr, targets)
+}
+
+/// A stand-in HTTP tracker that hands out one peer.
+async fn fake_tracker(peer: SocketAddr) -> SocketAddr {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let SocketAddr::V4(peer) = peer else { panic!("an IPv4 peer") };
+    let mut body = b"d8:intervali1800e5:peers6:".to_vec();
+    body.extend_from_slice(&peer.ip().octets());
+    body.extend_from_slice(&peer.port().to_be_bytes());
+    body.push(b'e');
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut c, _)) = listener.accept().await else { return };
+            let body = body.clone();
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    let Ok(b) = c.read_u8().await else { return };
+                    head.push(b);
+                }
+                let mut reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).into_bytes();
+                reply.extend_from_slice(&body);
+                let _ = c.write_all(&reply).await;
+            });
+        }
+    });
+    addr
+}
+
+/// Trackers and peers are reached through a proxy, SOCKS5 and HTTP alike,
+/// and with "only through the proxy" nobody gets in around it.
+#[tokio::test(flavor = "multi_thread")]
+async fn through_a_proxy() {
+    use ferrite_engine::{Proxy, ProxyKind};
+    let seed_dir = tempfile::tempdir().unwrap();
+    let data = random_bytes(700_001);
+    std::fs::write(seed_dir.path().join("data.bin"), &data).unwrap();
+
+    let rt = tokio::runtime::Handle::current();
+    let seeder = Session::new(config(seed_dir.path(), None), rt.clone()).unwrap();
+    let seeder_addr: SocketAddr = ([127, 0, 0, 1], seeder.listen_port()).into();
+    let tracker = fake_tracker(seeder_addr).await;
+    let torrent = create_torrent(&seed_dir.path().join("data.bin"), 65536, &[format!("http://{tracker}/announce")]).unwrap();
+    let hash = seeder.add_torrent_bytes(&torrent, None).unwrap();
+    wait_for(&seeder, &hash, TorrentState::Seeding).await;
+
+    let mut sessions = Vec::new();
+    for kind in [ProxyKind::Socks5, ProxyKind::Http] {
+        for auth in [None, Some(("me", "p w:1", "bWU6cCB3OjE="))] {
+            let (proxy, targets) = fake_proxy(auth).await;
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = config(dir.path(), None);
+            cfg.settings.proxy = Some(Proxy {
+                kind,
+                host: "127.0.0.1".into(),
+                port: proxy.port(),
+                auth: auth.map(|(user, password, _)| (user.to_string(), password.to_string())),
+            });
+            cfg.settings.proxy_only = true;
+            let leecher = Session::new(cfg, rt.clone()).unwrap();
+            // No peer is given: the tracker, asked through the proxy, names the seeder.
+            leecher.add_torrent_bytes(&torrent, None).unwrap();
+            wait_for(&leecher, &hash, TorrentState::Seeding).await;
+            assert_eq!(std::fs::read(dir.path().join("data.bin")).unwrap(), data);
+            let targets = targets.lock().unwrap().clone();
+            assert!(targets.contains(&tracker.port()), "{kind:?} {auth:?}: the tracker was asked through the proxy: {targets:?}");
+            assert!(targets.contains(&seeder_addr.port()), "{kind:?} {auth:?}: the peer was reached through the proxy: {targets:?}");
+            sessions.push((leecher, dir));
+        }
+    }
+
+    // Nobody connects to a session that only uses its proxy...
+    let (hidden, _dir) = &sessions[0];
+    let hidden_addr: SocketAddr = ([127, 0, 0, 1], hidden.listen_port()).into();
+    let other_dir = tempfile::tempdir().unwrap();
+    // This one has a dead proxy for its tracker, so it never learns of the
+    // seeder, and reaches peers directly.
+    let mut cfg = config(other_dir.path(), None);
+    cfg.settings.proxy = Some(Proxy { kind: ProxyKind::Socks5, host: "127.0.0.1".into(), port: 9, auth: None });
+    cfg.settings.proxy_peers = false;
+    let other = Session::new(cfg, rt).unwrap();
+    other.add_torrent_bytes(&torrent, None).unwrap();
+    for _ in 0..10 {
+        let _ = other.add_peer(&hash, hidden_addr);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(other.status(&hash).unwrap().completed, 0);
+    assert_eq!(hidden.connections(), 0);
+
+    // ...until it is allowed to take direct connections again.
+    let mut open = hidden.settings();
+    open.proxy_only = false;
+    hidden.apply_settings(open);
+    wait_until("the download completes directly", || {
+        let _ = other.add_peer(&hash, hidden_addr);
+        other.status(&hash).unwrap().state == TorrentState::Seeding
+    })
+    .await;
+}

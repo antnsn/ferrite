@@ -26,7 +26,7 @@ mod icon {
     pub const BACK: char = '\u{E72B}';
     pub const FOLDER: char = '\u{E8B7}';
     pub const COPY: char = '\u{E8C8}';
-    pub const SECTIONS: [char; 8] = ['\u{E896}', '\u{E774}', '\u{EC4A}', '\u{E72D}', '\u{E790}', '\u{E99A}', '\u{E71B}', '\u{EB41}'];
+    pub const SECTIONS: [char; 9] = ['\u{E896}', '\u{E774}', '\u{E8AB}', '\u{EC4A}', '\u{E72D}', '\u{E790}', '\u{E99A}', '\u{E71B}', '\u{EB41}'];
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -572,7 +572,7 @@ mod tests {
         );
 
         // Speed section: type a limit and commit with Enter.
-        assert_eq!(click(&mut p, |p| p.nav_rect(NAV, 2)), PageAction::Redraw);
+        assert_eq!(click(&mut p, |p| p.nav_rect(NAV, 3)), PageAction::Redraw);
         assert_eq!(click(&mut p, |p| control(p, "speed.download_limit")), PageAction::Redraw);
         assert!(p.editing());
         assert_eq!(p.key(Key::Backspace), PageAction::Redraw); // clears the "0"
@@ -593,7 +593,7 @@ mod tests {
         assert_eq!(p.key(Key::Escape), PageAction::Redraw);
         assert_eq!(p.key(Key::Escape), PageAction::Close);
 
-        click(&mut p, |p| p.nav_rect(NAV, 4));
+        click(&mut p, |p| p.nav_rect(NAV, 5));
         let theme = control(&p, "interface.theme");
         let light = Rect::new(theme.x + theme.w * 5.0 / 6.0 - 2.0, theme.y, 4.0, theme.h);
         assert_eq!(click(&mut p, |_| light), PageAction::Set { key: "interface.theme", value: "light".into() });

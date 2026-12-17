@@ -35,7 +35,9 @@ All three share the same engine, the same `config.toml` and the same control API
 - Run a program when a download finishes (started without a shell, so torrent
   names cannot inject commands)
 - Watch folder
-- UPnP port forwarding
+- Port forwarding with UPnP, or NAT-PMP where the router has no UPnP
+- SOCKS5 and HTTP proxies for trackers and peers, with an option to let
+  nothing bypass the proxy
 - One commented TOML config file, reloaded while Ferrite runs
 - Web interface with password sign-in
 - Works with Sonarr, Radarr, Lidarr, Readarr and Prowlarr as a download client

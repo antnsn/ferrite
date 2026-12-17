@@ -767,7 +767,7 @@ pub fn call_as(ctrl: &Controller, method: &str, params: &Value, access: Access) 
                 "port_forwarding": match s.port_forward() {
                     PortForward::Off => json!({ "state": "off" }),
                     PortForward::Searching => json!({ "state": "searching" }),
-                    PortForward::Mapped { external_ip } => json!({ "state": "mapped", "external_ip": external_ip.map(|ip| ip.to_string()) }),
+                    PortForward::Mapped { external_ip, method } => json!({ "state": "mapped", "method": method, "external_ip": external_ip.map(|ip| ip.to_string()) }),
                     PortForward::Failed(why) => json!({ "state": "failed", "error": why }),
                 },
                 "torrents": all.len(),

@@ -50,6 +50,7 @@ enum Cmd {
 pub(crate) struct Dht {
     tx: mpsc::UnboundedSender<Cmd>,
     nodes: Arc<AtomicUsize>,
+    quiet: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Dht {
@@ -61,6 +62,7 @@ impl Dht {
         let nodes = Arc::new(AtomicUsize::new(0));
         let state_path = state_dir.map(|d| d.join("dht.dat"));
         let mut actor = Actor::new(sock, nodes.clone(), state_path);
+        let quiet = actor.quiet.clone();
 
         // Literal addresses are usable immediately; host names resolve in the background.
         let (literal, named): (Vec<_>, Vec<_>) =
@@ -79,7 +81,7 @@ impl Dht {
             });
         }
         tokio::spawn(actor.run(rx));
-        Some(Dht { tx, nodes })
+        Some(Dht { tx, nodes, quiet })
     }
 
     pub fn add_node(&self, addr: SocketAddr) {
@@ -93,6 +95,12 @@ impl Dht {
         let (reply, rx) = mpsc::unbounded_channel();
         let _ = self.tx.send(Cmd::GetPeers { info_hash, announce_port, reply });
         rx
+    }
+
+    /// While quiet the node sends nothing at all: no queries and no
+    /// answers. For when traffic must not bypass a proxy.
+    pub fn set_quiet(&self, quiet: bool) {
+        self.quiet.store(quiet, Ordering::Relaxed);
     }
 
     /// Nodes currently in the routing table.
@@ -188,6 +196,7 @@ struct Pending {
 
 struct Actor {
     sock: UdpSocket,
+    quiet: Arc<std::sync::atomic::AtomicBool>,
     id: Id,
     /// `buckets[i]` holds nodes sharing exactly `i` leading bits with our id.
     buckets: Vec<Vec<Node>>,
@@ -212,6 +221,7 @@ impl Actor {
     fn new(sock: UdpSocket, node_count: Arc<AtomicUsize>, state_path: Option<PathBuf>) -> Self {
         let mut actor = Actor {
             sock,
+            quiet: Arc::default(),
             id: random_id(),
             buckets: (0..160).map(|_| Vec::new()).collect(),
             pending: HashMap::new(),
@@ -368,6 +378,9 @@ impl Actor {
     // ---- outgoing queries ----------------------------------------------
 
     fn send(&self, msg: &Value, addr: SocketAddr) {
+        if self.quiet.load(Ordering::Relaxed) {
+            return;
+        }
         // A full socket buffer just drops the datagram, as UDP may anyway.
         let _ = self.sock.try_send_to(&ferrite_bencode::encode(msg), addr);
     }

@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use ferrite_engine::{SessionConfig, Settings};
+use ferrite_engine::{ProxyKind, SessionConfig, Settings};
 use serde::{Deserialize, Serialize};
 
 pub const FILE_NAME: &str = "config.toml";
@@ -17,6 +17,7 @@ pub const FILE_NAME: &str = "config.toml";
 pub struct Config {
     pub downloads: Downloads,
     pub connection: Connection,
+    pub proxy: Proxy,
     pub speed: Speed,
     pub bittorrent: BitTorrent,
     pub interface: Interface,
@@ -67,6 +68,25 @@ pub struct Connection {
     pub ip_filter_path: PathBuf,
     /// Addresses, CIDR blocks and `from-to` ranges, separated by commas.
     pub banned_ips: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Proxy {
+    pub kind: String,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    /// Kept as typed: the proxy needs the password itself, not a hash.
+    pub password: String,
+    pub peers: bool,
+    pub only: bool,
+}
+
+impl Default for Proxy {
+    fn default() -> Self {
+        Proxy { kind: "none".into(), host: String::new(), port: 1080, username: String::new(), password: String::new(), peers: true, only: false }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -247,6 +267,7 @@ impl Default for Agents {
 }
 
 const PASSWORD_KEY: &str = "web.password";
+const PROXY_PASSWORD_KEY: &str = "proxy.password";
 /// What [`Config::get`] returns in place of a stored password.
 pub const PASSWORD_MASK: &str = "••••••••";
 const HASH_PREFIX: &str = "pbkdf2-sha256:";
@@ -318,9 +339,10 @@ impl Field {
 }
 
 /// Sections in display order: (id in the file, title).
-pub const SECTIONS: [(&str, &str); 8] = [
+pub const SECTIONS: [(&str, &str); 9] = [
     ("downloads", "Downloads"),
     ("connection", "Connection"),
+    ("proxy", "Proxy"),
     ("speed", "Speed"),
     ("bittorrent", "BitTorrent"),
     ("interface", "Interface"),
@@ -344,10 +366,17 @@ pub const FIELDS: &[Field] = &[
     Field { key: "connection.listen_port", label: "Listening port", help: "TCP port for incoming peers, and UDP port for the DHT.", kind: Kind::Int { min: 1, max: 65535, unit: "", zero: None }, restart: true, user_only: false },
     Field { key: "connection.max_connections", label: "Global connection limit", help: "Peer connections across all torrents.", kind: Kind::Int { min: 0, max: 100_000, unit: "", zero: Some("Unlimited") }, restart: false, user_only: false },
     Field { key: "connection.max_connections_per_torrent", label: "Connections per torrent", help: "Peer connections a single torrent may hold.", kind: Kind::Int { min: 1, max: 5000, unit: "", zero: None }, restart: false, user_only: false },
-    Field { key: "connection.upnp", label: "Port forwarding (UPnP)", help: "Ask the router to forward the listening port, so peers can reach you.", kind: Kind::Bool, restart: false, user_only: false },
+    Field { key: "connection.upnp", label: "Port forwarding (UPnP / NAT-PMP)", help: "Ask the router to forward the listening port, so peers can reach you.", kind: Kind::Bool, restart: false, user_only: false },
     Field { key: "connection.ip_filter_enabled", label: "Use an IP filter file", help: "Refuse peers whose address is on a blocklist.", kind: Kind::Bool, restart: false, user_only: false },
     Field { key: "connection.ip_filter_path", label: "IP filter file", help: "A blocklist in eMule (.dat), PeerGuardian (.p2p) or plain format (addresses, CIDR blocks, from-to ranges). Read again when the file changes.", kind: Kind::Path, restart: false, user_only: false },
     Field { key: "connection.banned_ips", label: "Banned addresses", help: "Always refused, with or without a filter file. Addresses, CIDR blocks or from-to ranges, separated by commas.", kind: Kind::Text, restart: false, user_only: false },
+    Field { key: "proxy.kind", label: "Proxy", help: "Reach trackers, and peers if chosen below, through a proxy server.", kind: Kind::Choice(&["none", "socks5", "http"]), restart: false, user_only: true },
+    Field { key: "proxy.host", label: "Host", help: "Name or address of the proxy server.", kind: Kind::Text, restart: false, user_only: true },
+    Field { key: "proxy.port", label: "Port", help: "Usually 1080 for SOCKS5, 8080 or 3128 for HTTP.", kind: Kind::Int { min: 1, max: 65535, unit: "", zero: None }, restart: false, user_only: true },
+    Field { key: "proxy.username", label: "User name", help: "Leave empty if the proxy needs no sign-in.", kind: Kind::Text, restart: false, user_only: true },
+    Field { key: "proxy.password", label: "Password", help: "Stored in config.toml as typed, because the proxy needs it.", kind: Kind::Text, restart: false, user_only: true },
+    Field { key: "proxy.peers", label: "Use the proxy for peers", help: "Connect to peers through the proxy as well. An HTTP proxy must allow CONNECT to any port for this.", kind: Kind::Bool, restart: false, user_only: true },
+    Field { key: "proxy.only", label: "Only through the proxy", help: "Let nothing bypass the proxy: turns off what cannot use it (the DHT, UDP trackers, incoming connections, port forwarding).", kind: Kind::Bool, restart: false, user_only: true },
     Field { key: "speed.download_limit", label: "Download limit", help: "Global download rate.", kind: RATE, restart: false, user_only: false },
     Field { key: "speed.upload_limit", label: "Upload limit", help: "Global upload rate.", kind: RATE, restart: false, user_only: false },
     Field { key: "speed.use_alt_limits", label: "Use alternative limits", help: "Switch to the second pair of limits below, e.g. while working.", kind: Kind::Bool, restart: false, user_only: false },
@@ -465,8 +494,9 @@ impl Config {
     /// The value of a setting as plain text (no quotes), e.g. `"true"`, `"13003"`.
     pub fn get(&self, key: &str) -> Option<String> {
         field(key)?;
-        if key == PASSWORD_KEY {
-            return Some(if self.web.password.is_empty() { String::new() } else { PASSWORD_MASK.to_string() });
+        if key == PASSWORD_KEY || key == PROXY_PASSWORD_KEY {
+            let stored = if key == PASSWORD_KEY { &self.web.password } else { &self.proxy.password };
+            return Some(if stored.is_empty() { String::new() } else { PASSWORD_MASK.to_string() });
         }
         Some(match self.value(key)? {
             toml::Value::String(s) => s,
@@ -483,6 +513,12 @@ impl Config {
             // The mask is what `get` hands out: committing it changes nothing.
             if text != PASSWORD_MASK {
                 self.web.password = if text.is_empty() { String::new() } else { hash_password(text) };
+            }
+            return Ok(());
+        }
+        if key == PROXY_PASSWORD_KEY {
+            if text != PASSWORD_MASK {
+                self.proxy.password = text.to_string();
             }
             return Ok(());
         }
@@ -586,6 +622,9 @@ impl Config {
             max_active_uploads: self.bittorrent.max_active_uploads as usize,
             max_active_torrents: self.bittorrent.max_active_torrents as usize,
             upnp: self.connection.upnp,
+            proxy: self.proxy.engine(),
+            proxy_peers: self.proxy.peers,
+            proxy_only: self.proxy.only,
         }
     }
 
@@ -596,6 +635,24 @@ impl Config {
         cfg.dht = self.bittorrent.dht;
         cfg.state_dir = Some(state_dir.to_path_buf());
         cfg
+    }
+}
+
+impl Proxy {
+    /// The proxy the engine should use; none while the kind is "none" or
+    /// no host is given.
+    fn engine(&self) -> Option<ferrite_engine::Proxy> {
+        let kind = match self.kind.as_str() {
+            "socks5" => ProxyKind::Socks5,
+            "http" => ProxyKind::Http,
+            _ => return None,
+        };
+        let host = self.host.trim();
+        if host.is_empty() {
+            return None;
+        }
+        let auth = (!self.username.is_empty()).then(|| (self.username.clone(), self.password.clone()));
+        Some(ferrite_engine::Proxy { kind, host: host.to_string(), port: self.port, auth })
     }
 }
 
@@ -702,6 +759,30 @@ mod tests {
         assert_eq!(cfg.settings().upload_limit, 256 * 1024);
         assert_eq!(cfg.settings().ratio_limit, None);
         assert!(Config::parse("[speed\n").is_err());
+    }
+
+    #[test]
+    fn proxy_settings() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.settings().proxy, None);
+        cfg.set("proxy.kind", "socks5").unwrap();
+        assert_eq!(cfg.settings().proxy, None, "no host yet");
+        cfg.set("proxy.host", " proxy.example ").unwrap();
+        cfg.set("proxy.only", "true").unwrap();
+        let s = cfg.settings();
+        let p = s.proxy.unwrap();
+        assert_eq!((p.kind, p.host.as_str(), p.port, &p.auth), (ProxyKind::Socks5, "proxy.example", 1080, &None));
+        assert!(s.proxy_peers && s.proxy_only);
+
+        // The password is kept as typed, and never handed out again.
+        cfg.set("proxy.username", "me").unwrap();
+        cfg.set("proxy.password", "s3cret").unwrap();
+        assert_eq!(cfg.get("proxy.password").unwrap(), PASSWORD_MASK);
+        cfg.set("proxy.password", PASSWORD_MASK).unwrap();
+        assert_eq!(cfg.settings().proxy.unwrap().auth, Some(("me".into(), "s3cret".into())));
+        assert_eq!(Config::parse(&cfg.to_toml()).unwrap(), cfg);
+        cfg.set("proxy.kind", "none").unwrap();
+        assert_eq!(cfg.settings().proxy, None);
     }
 
     #[test]

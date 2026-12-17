@@ -40,8 +40,16 @@ pub struct Settings {
     pub max_active_downloads: usize,
     pub max_active_uploads: usize,
     pub max_active_torrents: usize,
-    /// Ask the router (UPnP) to forward the listening port.
+    /// Ask the router (UPnP, else NAT-PMP) to forward the listening port.
     pub upnp: bool,
+    /// HTTP trackers are reached through this proxy.
+    pub proxy: Option<crate::Proxy>,
+    /// Peer connections go through the proxy too.
+    pub proxy_peers: bool,
+    /// Nothing may bypass the proxy: peers go through it, and what cannot
+    /// (the DHT, UDP trackers, incoming connections, port forwarding) is
+    /// switched off. Without a proxy this has no effect.
+    pub proxy_only: bool,
 }
 
 impl Settings {
@@ -62,6 +70,9 @@ impl Settings {
             max_active_uploads: 0,
             max_active_torrents: 0,
             upnp: false,
+            proxy: None,
+            proxy_peers: true,
+            proxy_only: false,
         }
     }
 }
@@ -131,6 +142,12 @@ pub(crate) struct Live {
     /// while nothing is blocked.
     filter: RwLock<Arc<crate::IpFilter>>,
     filtering: AtomicBool,
+    /// The proxy for peer connections, if they are to use one.
+    peer_proxy: RwLock<Option<Arc<crate::Proxy>>>,
+    /// The HTTP client for trackers while a proxy is set; an error if the
+    /// proxy settings make no sense, so that nothing goes out unproxied.
+    proxied_http: RwLock<Option<Result<reqwest::Client, String>>>,
+    proxy_only: AtomicBool,
     /// Connections refused because of the filter.
     pub refused: AtomicU64,
 }
@@ -151,7 +168,11 @@ impl Live {
             filter: RwLock::new(Arc::new(crate::IpFilter::new())),
             filtering: AtomicBool::new(false),
             refused: AtomicU64::new(0),
+            peer_proxy: RwLock::new(None),
+            proxied_http: RwLock::new(None),
+            proxy_only: AtomicBool::new(false),
         };
+        live.set_proxy(&settings);
         live.apply(settings);
         live
     }
@@ -166,7 +187,56 @@ impl Live {
         let milli = s.ratio_limit.filter(|r| *r > 0.0).map_or(0, |r| (r * 1000.0) as u64);
         self.ratio_limit_milli.store(milli, Ordering::Relaxed);
         self.seed_time_limit_secs.store(s.seed_time_limit.map_or(0, |d| d.as_secs().max(1)), Ordering::Relaxed);
+        let proxy_changed = {
+            let old = self.settings.lock().unwrap();
+            (&old.proxy, old.proxy_peers, old.proxy_only) != (&s.proxy, s.proxy_peers, s.proxy_only)
+        };
+        if proxy_changed {
+            self.set_proxy(&s);
+        }
         *self.settings.lock().unwrap() = s;
+    }
+
+    fn set_proxy(&self, s: &Settings) {
+        let only = s.proxy.is_some() && s.proxy_only;
+        self.proxy_only.store(only, Ordering::Relaxed);
+        *self.peer_proxy.write().unwrap() = s.proxy.clone().filter(|_| s.proxy_peers || only).map(Arc::new);
+        *self.proxied_http.write().unwrap() = s.proxy.as_ref().map(|p| {
+            let mut url = p.url();
+            if let Some((user, password)) = &p.auth {
+                let enc = |s: &str| crate::tracker::percent_encode(s.as_bytes());
+                url = url.replacen("://", &format!("://{}:{}@", enc(user), enc(password)), 1);
+            }
+            let proxy = reqwest::Proxy::all(&url).map_err(|_| format!("the proxy address {}:{} is not valid", p.host, p.port))?;
+            reqwest::Client::builder()
+                .user_agent("ferrite/0.1")
+                .timeout(Duration::from_secs(30))
+                .proxy(proxy)
+                .build()
+                .map_err(|e| e.to_string())
+        });
+    }
+
+    /// Whether everything must go through the proxy.
+    pub fn proxy_only(&self) -> bool {
+        self.proxy_only.load(Ordering::Relaxed)
+    }
+
+    /// The HTTP client for trackers: `direct` unless a proxy is set.
+    pub fn tracker_http(&self, direct: &reqwest::Client) -> Result<reqwest::Client, String> {
+        match &*self.proxied_http.read().unwrap() {
+            None => Ok(direct.clone()),
+            Some(client) => client.clone(),
+        }
+    }
+
+    /// Open a connection to a peer, through the proxy if peers use one.
+    pub async fn dial(&self, addr: std::net::SocketAddr) -> std::io::Result<tokio::net::TcpStream> {
+        let proxy = self.peer_proxy.read().unwrap().clone();
+        match proxy {
+            Some(proxy) => proxy.connect(addr).await,
+            None => tokio::net::TcpStream::connect(addr).await,
+        }
     }
 
     pub fn set_filter(&self, filter: crate::IpFilter) {

@@ -7,7 +7,9 @@ mod hooks;
 pub mod ipfilter;
 pub mod magnet;
 pub mod metainfo;
+pub mod natpmp;
 mod peer;
+pub mod proxy;
 pub mod session;
 pub mod settings;
 pub mod storage;
@@ -20,6 +22,7 @@ pub use ipfilter::IpFilter;
 pub use metainfo::{InfoHash, Metainfo, create_torrent};
 pub use magnet::Magnet;
 pub use session::{AddOptions, QueueMove, Session, SessionConfig, TorrentFile, TorrentState, TorrentStatus};
+pub use proxy::{Proxy, ProxyKind};
 pub use settings::Settings;
 pub use upnp::PortForward;
 

@@ -207,6 +207,7 @@ impl Session {
         };
         rt.spawn(accept_loop(session.inner.clone(), listener));
         rt.spawn(crate::upnp::run(session.inner.ctx.clone(), udp_port, stopped.clone()));
+        session.inner.quiet_dht();
         session.load_persisted();
         session.inner.requeue();
         rt.spawn(queue_loop(Arc::downgrade(&session.inner), stopped));
@@ -276,6 +277,7 @@ impl Session {
     /// Change limits and defaults on the fly; running transfers adapt at once.
     pub fn apply_settings(&self, settings: Settings) {
         self.inner.ctx.live.apply(settings);
+        self.inner.quiet_dht();
         self.inner.requeue();
     }
 
@@ -736,6 +738,13 @@ impl Session {
 }
 
 impl Inner {
+    /// Silence the DHT while nothing may bypass the proxy.
+    fn quiet_dht(&self) {
+        if let Some(dht) = &self.ctx.dht {
+            dht.set_quiet(self.ctx.live.proxy_only());
+        }
+    }
+
     /// The queue's membership or order changed: remember it and re-evaluate.
     fn queue_changed(&self) {
         if let Some(dir) = &self.ctx.state_dir {
@@ -906,7 +915,8 @@ async fn accept_loop(inner: Arc<Inner>, listener: std::net::TcpListener) {
             tokio::time::sleep(Duration::from_millis(200)).await;
             continue;
         };
-        if inner.ctx.live.refuse(addr.ip()) {
+        // Accepting would show peers our address, not the proxy's.
+        if inner.ctx.live.proxy_only() || inner.ctx.live.refuse(addr.ip()) {
             continue;
         }
         let inner = inner.clone();
