@@ -47,6 +47,10 @@ The web interface, served by the daemon (here from the Docker image):
 | --- | --- |
 | ![Torrent details and file selection](docs/images/web-details.png) | ![Settings](docs/images/web-settings.png) |
 
+Categories with their own save path and seeding rules, and tags:
+
+![Categories and tags](docs/images/web-labels.png)
+
 <img src="docs/images/web-phone.png" alt="The web interface on a phone" width="260">
 
 The desktop app. These are rendered offscreen with sample data by
