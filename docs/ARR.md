@@ -74,7 +74,8 @@ Ferrite identifies itself as qBittorrent 4.6 (Web API 2.9.3).
 
 Other tools that speak to qBittorrent (qui, cross-seed, autobrr, qbit_manage)
 use more of its API (`sync/maindata`, renaming files) and are not expected
-to work yet.
+to work yet. The alternative-limits switch (`transfer/speedLimitsMode`,
+`transfer/toggleSpeedLimitsMode`) and `transfer/banPeers` are answered.
 
 ## How it is built
 

@@ -229,6 +229,8 @@ fn torrent_json(ctrl: &Controller, t: &TorrentStatus, position: usize, now: u64)
 
 fn preferences(ctrl: &Controller) -> Value {
     let cfg = ctrl.config();
+    let time = |text: &str| ferrite_config::parse_time(text).unwrap_or(0);
+    let (from, to) = (time(&cfg.speed.schedule_from), time(&cfg.speed.schedule_to));
     json!({
         "save_path": path_text(&cfg.downloads.save_path),
         "max_ratio_enabled": cfg.bittorrent.ratio_limit_enabled,
@@ -250,6 +252,18 @@ fn preferences(ctrl: &Controller) -> Value {
         "listen_port": ctrl.session.listen_port(),
         "dl_limit": cfg.speed.download_limit as u64 * 1024,
         "up_limit": cfg.speed.upload_limit as u64 * 1024,
+        "alt_dl_limit": cfg.speed.alt_download_limit as u64 * 1024,
+        "alt_up_limit": cfg.speed.alt_upload_limit as u64 * 1024,
+        "scheduler_enabled": cfg.speed.schedule_enabled,
+        "schedule_from_hour": from / 60,
+        "schedule_from_min": from % 60,
+        "schedule_to_hour": to / 60,
+        "schedule_to_min": to % 60,
+        // 0 = every day, 1 = weekdays, 2 = weekends.
+        "scheduler_days": match cfg.speed.schedule_days.as_str() { "weekdays" => 1, "weekends" => 2, _ => 0 },
+        "ip_filter_enabled": cfg.connection.ip_filter_enabled,
+        "ip_filter_path": path_text(&cfg.connection.ip_filter_path),
+        "banned_IPs": cfg.connection.banned_ips.split(',').map(str::trim).filter(|e| !e.is_empty()).collect::<Vec<_>>().join("\n"),
         "start_paused_enabled": cfg.downloads.start_paused,
         "web_ui_port": cfg.web.port,
     })
@@ -348,6 +362,28 @@ pub fn handle(ctrl: &Controller, req: &Request) -> Response {
                     "connection_status": "connected",
                 }),
             )
+        }
+        "transfer/speedLimitsMode" => Response::text("200 OK", if ctrl.config().speed.use_alt_limits { "1" } else { "0" }),
+        "transfer/toggleSpeedLimitsMode" => {
+            let on = ctrl.config().speed.use_alt_limits;
+            match ctrl.set("speed.use_alt_limits", if on { "false" } else { "true" }) {
+                Ok(()) => ok(),
+                Err(e) => Response::text("500 Internal Server Error", &e),
+            }
+        }
+        "transfer/banPeers" => {
+            // host:port|host:port; IPv6 hosts come in brackets.
+            let mut banned: Vec<String> = ctrl.config().connection.banned_ips.split(',').map(|e| e.trim().to_string()).filter(|e| !e.is_empty()).collect();
+            for peer in form.get("peers").unwrap_or("").split('|') {
+                let host = peer.rsplit_once(':').map_or(peer, |(host, _)| host).trim().trim_matches(['[', ']']);
+                if host.parse::<std::net::IpAddr>().is_ok() && !banned.iter().any(|b| b == host) {
+                    banned.push(host.to_string());
+                }
+            }
+            match ctrl.set("connection.banned_ips", &banned.join(", ")) {
+                Ok(()) => ok(),
+                Err(e) => Response::text("500 Internal Server Error", &e),
+            }
         }
         "torrents/info" => {
             let category = form.get("category");

@@ -4,6 +4,7 @@
 pub mod bitfield;
 mod dht;
 mod hooks;
+pub mod ipfilter;
 pub mod magnet;
 pub mod metainfo;
 mod peer;
@@ -15,6 +16,7 @@ pub mod upnp;
 pub mod tracker;
 pub mod wire;
 
+pub use ipfilter::IpFilter;
 pub use metainfo::{InfoHash, Metainfo, create_torrent};
 pub use magnet::Magnet;
 pub use session::{AddOptions, QueueMove, Session, SessionConfig, TorrentFile, TorrentState, TorrentStatus};

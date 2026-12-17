@@ -263,7 +263,16 @@ function render() {
       h('span', {}, `${s.connections} connections`),
       s.dht_nodes == null ? null : h('span', {}, `DHT ${s.dht_nodes} nodes`),
       h('span', { title: s.port_forwarding.error || '' }, `Port ${s.listen_port}` + (fwd ? ` · ${fwd}` : '')),
-      h('span', { class: 'spacer' }), h('span', {}, 'Ferrite ' + s.version));
+      s.ip_filter.ranges || s.ip_filter.error
+        ? h('span', { class: s.ip_filter.error ? 'warn' : '', title: s.ip_filter.error || `${s.ip_filter.refused} connections refused` },
+          `IP filter ${s.ip_filter.ranges} range${s.ip_filter.ranges === 1 ? '' : 's'}`)
+        : null,
+      h('span', { class: 'spacer' }),
+      h('button', { class: 'alt' + (s.alt_limits ? ' on' : ''), type: 'button', 'aria-pressed': String(s.alt_limits),
+        title: 'Alternative speed limits. Set them, and a schedule, under Settings.',
+        onclick: async () => { if (await act('settings.set', { key: 'speed.use_alt_limits', value: !s.alt_limits })) refresh(); } },
+        s.alt_limits ? 'Alternative limits on' : 'Alternative limits'),
+      h('span', {}, 'Ferrite ' + s.version));
   }
 }
 
@@ -639,7 +648,8 @@ async function showSettings() {
         s.options.map((o) => h('option', { value: o, selected: o === s.value }, o)));
     } else {
       const numeric = s.type === 'integer' || s.type === 'number';
-      control = h('input', { class: 'field' + (numeric ? ' num' : ' long'), type: numeric ? 'number' : 'text', value: s.value,
+      const short = numeric || s.type === 'time';
+      control = h('input', { class: 'field' + (short ? ' num' : ' long'), type: numeric ? 'number' : s.type === 'time' ? 'time' : 'text', value: s.value,
         min: s.min, max: s.max, step: s.type === 'number' ? '0.1' : null, disabled: s.user_only,
         onchange: (e) => commit(e.target.value, () => { e.target.value = s.value; }) });
     }

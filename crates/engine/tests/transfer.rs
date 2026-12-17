@@ -461,3 +461,67 @@ async fn per_torrent_speed_limit() {
     assert!(start.elapsed() > Duration::from_millis(1800), "took {:?}", start.elapsed());
     assert_eq!(std::fs::read(leech_dir.path().join("slow.bin")).unwrap(), data);
 }
+
+/// A blocked address is refused in both directions, and a peer that is
+/// already connected is dropped when its address becomes blocked.
+#[tokio::test(flavor = "multi_thread")]
+async fn ip_filter_refuses_peers() {
+    use ferrite_engine::IpFilter;
+    let seed_dir = tempfile::tempdir().unwrap();
+    let leech_dir = tempfile::tempdir().unwrap();
+    std::fs::write(seed_dir.path().join("data.bin"), random_bytes(900_001)).unwrap();
+    let torrent = create_torrent(&seed_dir.path().join("data.bin"), 65536, &[]).unwrap();
+
+    let rt = tokio::runtime::Handle::current();
+    let seeder = Session::new(config(seed_dir.path(), None), rt.clone()).unwrap();
+    let hash = seeder.add_torrent_bytes(&torrent, None).unwrap();
+    wait_for(&seeder, &hash, TorrentState::Seeding).await;
+    let leecher = Session::new(config(leech_dir.path(), None), rt).unwrap();
+    leecher.add_torrent_bytes(&torrent, None).unwrap();
+    let addr: SocketAddr = ([127, 0, 0, 1], seeder.listen_port()).into();
+    let (loopback, _) = IpFilter::parse("local:127.0.0.0-127.255.255.255\n");
+
+    // Incoming: the seeder hangs up before the handshake.
+    seeder.set_ip_filter(loopback.clone());
+    assert_eq!(seeder.ip_filter_stats(), (1, 0));
+    leecher.add_peer(&hash, addr).unwrap();
+    wait_until("the seeder refuses the connection", || seeder.ip_filter_stats().1 >= 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(leecher.status(&hash).unwrap().completed, 0);
+    assert_eq!(seeder.connections(), 0);
+    seeder.set_ip_filter(IpFilter::new());
+
+    // Outgoing: the leecher never dials.
+    leecher.set_ip_filter(loopback.clone());
+    wait_until("the leecher refuses to dial", || {
+        let _ = leecher.add_peer(&hash, addr);
+        leecher.ip_filter_stats().1 >= 1
+    })
+    .await;
+    assert_eq!(seeder.connections(), 0);
+    leecher.set_ip_filter(IpFilter::new());
+
+    // An established connection ends when its address is blocked. Slow the
+    // transfer down so it is still running by then.
+    let mut slow = leecher.settings();
+    slow.download_limit = 64 * 1024;
+    leecher.apply_settings(slow.clone());
+    wait_until("the peers connect", || {
+        let _ = leecher.add_peer(&hash, addr);
+        seeder.connections() == 1
+    })
+    .await;
+    seeder.set_ip_filter(loopback);
+    wait_until("the seeder drops the peer", || seeder.connections() == 0).await;
+    assert_ne!(leecher.status(&hash).unwrap().state, TorrentState::Seeding);
+
+    // With the filter lifted the download completes.
+    seeder.set_ip_filter(IpFilter::new());
+    slow.download_limit = 0;
+    leecher.apply_settings(slow);
+    wait_until("the download completes", || {
+        let _ = leecher.add_peer(&hash, addr);
+        leecher.status(&hash).unwrap().state == TorrentState::Seeding
+    })
+    .await;
+}

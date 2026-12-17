@@ -9,6 +9,7 @@
 
 pub mod cross_seed;
 pub mod mcp;
+mod policy;
 pub mod server;
 mod qbit;
 pub mod web;
@@ -38,6 +39,9 @@ pub struct Controller {
     ticks: AtomicU64,
     labels: Mutex<Labels>,
     auto: Mutex<cross_seed::Auto>,
+    filter: Mutex<policy::FilterState>,
+    /// What the speed schedule last asked for; `None` until it has been consulted.
+    scheduled: Mutex<Option<bool>>,
 }
 
 /// Seeding limits for a torrent or a category.
@@ -228,8 +232,11 @@ impl Controller {
             ticks: AtomicU64::new(0),
             labels: Mutex::new(labels),
             auto: Mutex::new(cross_seed::Auto::default()),
+            filter: Mutex::default(),
+            scheduled: Mutex::new(None),
         };
         ctrl.apply_limits();
+        ctrl.refresh_ip_filter();
         ctrl
     }
 
@@ -274,6 +281,8 @@ impl Controller {
             self.settle_cross_seeds();
             self.queue_completed();
             self.act_on_reached_limits();
+            self.refresh_ip_filter();
+            self.follow_schedule_now();
         }
         if ticks % 120 == 60 {
             self.prune_labels();
@@ -654,6 +663,7 @@ fn kind_name(kind: Kind) -> &'static str {
         Kind::Float { .. } => "number",
         Kind::Path => "path",
         Kind::Text => "text",
+        Kind::Time => "time",
         Kind::Choice(_) => "choice",
     }
 }
@@ -763,6 +773,8 @@ pub fn call_as(ctrl: &Controller, method: &str, params: &Value, access: Access) 
                 "torrents": all.len(),
                 "download_rate": all.iter().map(|t| t.down_rate).sum::<u64>(),
                 "upload_rate": all.iter().map(|t| t.up_rate).sum::<u64>(),
+                "alt_limits": ctrl.config().speed.use_alt_limits,
+                "ip_filter": ctrl.ip_filter_json(),
                 "config_file": ctrl.config_path().to_string_lossy(),
             }))
         }
@@ -1164,6 +1176,71 @@ mod tests {
         assert_eq!(c.reload_if_changed(), Ok(true));
         assert_eq!(c.session.settings().upload_limit, 64 * 1024);
         assert_eq!(c.reload_if_changed(), Ok(false));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ip_filter_and_speed_schedule() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = controller(dir.path());
+        let filter = |c: &Controller| {
+            c.refresh_ip_filter();
+            call(c, "status", &json!({})).unwrap()["ip_filter"].clone()
+        };
+        assert_eq!(filter(&c), json!({ "enabled": false, "ranges": 0, "refused": 0, "error": null }));
+
+        // Banned addresses work without a file; a bad entry is reported, the rest still apply.
+        c.set("connection.banned_ips", "10.0.0.0/8, 192.168.1.5, what").unwrap();
+        let f = filter(&c);
+        assert_eq!(f["ranges"], 2);
+        assert!(f["error"].as_str().unwrap().contains("'what'"), "{f}");
+        c.set("connection.banned_ips", "10.0.0.0/8").unwrap();
+        assert_eq!(filter(&c)["error"], json!(null));
+
+        // A missing file is an error, not a silent pass.
+        let list = dir.path().join("blocklist.p2p");
+        c.set("connection.ip_filter_path", &list.to_string_lossy()).unwrap();
+        c.set("connection.ip_filter_enabled", "true").unwrap();
+        let f = filter(&c);
+        assert_eq!((&f["enabled"], &f["ranges"]), (&json!(true), &json!(1)));
+        assert!(f["error"].as_str().unwrap().contains("blocklist.p2p"), "{f}");
+
+        // The file is read once it exists, and again when it changes.
+        std::fs::write(&list, "Org:1.0.0.0-1.0.0.255\nOther:2.0.0.0-2.0.0.255\n").unwrap();
+        assert_eq!(filter(&c), json!({ "enabled": true, "ranges": 3, "refused": 0, "error": null }));
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        std::fs::write(&list, "Org:1.0.0.0-1.0.0.255\nrubbish\n").unwrap();
+        let f = filter(&c);
+        assert_eq!(f["ranges"], 2);
+        assert!(f["error"].as_str().unwrap().contains("1 lines"), "{f}");
+        c.set("connection.ip_filter_enabled", "false").unwrap();
+        assert_eq!(filter(&c)["ranges"], 1);
+
+        // The schedule: 22:00 to 06:00 on weekdays.
+        c.set("speed.alt_download_limit", "100").unwrap();
+        c.set("speed.schedule_from", "22:00").unwrap();
+        c.set("speed.schedule_to", "06:00").unwrap();
+        c.set("speed.schedule_days", "weekdays").unwrap();
+        let alt = |c: &Controller| (c.config().speed.use_alt_limits, c.session.settings().download_limit);
+        c.follow_schedule(0, 23 * 60);
+        assert_eq!(alt(&c), (false, 0), "the schedule is off");
+        c.set("speed.schedule_enabled", "true").unwrap();
+        c.follow_schedule(0, 21 * 60);
+        assert_eq!(alt(&c), (false, 0));
+        c.follow_schedule(0, 22 * 60);
+        assert_eq!(alt(&c), (true, 100 * 1024));
+        // Switched off by hand: that holds until the next boundary.
+        c.set("speed.use_alt_limits", "false").unwrap();
+        c.follow_schedule(1, 3 * 60);
+        assert_eq!(alt(&c), (false, 0));
+        c.follow_schedule(1, 6 * 60);
+        c.follow_schedule(1, 22 * 60);
+        assert_eq!(alt(&c), (true, 100 * 1024));
+        c.follow_schedule(2, 6 * 60);
+        assert_eq!(alt(&c), (false, 0));
+        // Saturday night is not a weekday.
+        c.follow_schedule(5, 23 * 60);
+        assert_eq!(alt(&c), (false, 0));
+        assert_eq!(call(&c, "status", &json!({})).unwrap()["alt_limits"], false);
     }
 
     #[tokio::test(flavor = "multi_thread")]

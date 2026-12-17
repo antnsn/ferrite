@@ -279,6 +279,17 @@ impl Session {
         self.inner.requeue();
     }
 
+    /// Refuse connections to and from these addresses. Peers already
+    /// connected from a blocked address are dropped within a second.
+    pub fn set_ip_filter(&self, filter: crate::IpFilter) {
+        self.inner.ctx.live.set_filter(filter);
+    }
+
+    /// Ranges in the filter, and connections refused because of it.
+    pub fn ip_filter_stats(&self) -> (usize, u64) {
+        (self.inner.ctx.live.filter().len(), self.inner.ctx.live.refused.load(Ordering::Relaxed))
+    }
+
     /// Open peer connections across all torrents.
     pub fn connections(&self) -> usize {
         self.inner.ctx.live.connections.load(Ordering::Relaxed)
@@ -895,6 +906,9 @@ async fn accept_loop(inner: Arc<Inner>, listener: std::net::TcpListener) {
             tokio::time::sleep(Duration::from_millis(200)).await;
             continue;
         };
+        if inner.ctx.live.refuse(addr.ip()) {
+            continue;
+        }
         let inner = inner.clone();
         tokio::spawn(async move {
             let Ok(Ok(hs)) = timeout(Duration::from_secs(10), Handshake::read(&mut stream)).await

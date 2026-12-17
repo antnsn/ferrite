@@ -24,7 +24,10 @@ All three share the same engine, the same `config.toml` and the same control API
 - Torrent files and magnet links, DHT, peer exchange, HTTP and UDP trackers
 - Choose which files to download and where, when adding or later
 - Queueing (maximum active downloads / uploads / torrents), in an order you control
-- Global speed limits with an alternative set, limits per torrent, connection limits
+- Global speed limits with an alternative set that can follow a schedule,
+  limits per torrent, connection limits
+- IP filtering: blocklists in eMule, PeerGuardian or plain format, plus
+  addresses you ban yourself
 - Categories with their own save path, and tags
 - Seeding rules: stop at a share ratio or after a time, set globally, per
   category or per torrent; then pause the torrent or remove it

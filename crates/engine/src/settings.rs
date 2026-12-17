@@ -2,7 +2,8 @@
 //! peers consult on their hot paths (rate limiters, connection counters).
 
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -126,6 +127,12 @@ pub(crate) struct Live {
     /// Peer connections open right now, across all torrents.
     pub connections: AtomicUsize,
     pub settings: Mutex<Settings>,
+    /// Addresses not to talk to. The flag keeps the lock off the hot path
+    /// while nothing is blocked.
+    filter: RwLock<Arc<crate::IpFilter>>,
+    filtering: AtomicBool,
+    /// Connections refused because of the filter.
+    pub refused: AtomicU64,
 }
 
 impl Live {
@@ -141,6 +148,9 @@ impl Live {
             seed_time_limit_secs: AtomicU64::new(0),
             connections: AtomicUsize::new(0),
             settings: Mutex::new(settings.clone()),
+            filter: RwLock::new(Arc::new(crate::IpFilter::new())),
+            filtering: AtomicBool::new(false),
+            refused: AtomicU64::new(0),
         };
         live.apply(settings);
         live
@@ -157,6 +167,29 @@ impl Live {
         self.ratio_limit_milli.store(milli, Ordering::Relaxed);
         self.seed_time_limit_secs.store(s.seed_time_limit.map_or(0, |d| d.as_secs().max(1)), Ordering::Relaxed);
         *self.settings.lock().unwrap() = s;
+    }
+
+    pub fn set_filter(&self, filter: crate::IpFilter) {
+        self.filtering.store(!filter.is_empty(), Ordering::Relaxed);
+        *self.filter.write().unwrap() = Arc::new(filter);
+    }
+
+    pub fn filter(&self) -> Arc<crate::IpFilter> {
+        self.filter.read().unwrap().clone()
+    }
+
+    /// Whether the filter forbids talking to `ip`.
+    pub fn blocked(&self, ip: IpAddr) -> bool {
+        self.filtering.load(Ordering::Relaxed) && self.filter.read().unwrap().blocks(ip)
+    }
+
+    /// Like [`blocked`](Self::blocked), and counts the refusal.
+    pub fn refuse(&self, ip: IpAddr) -> bool {
+        let blocked = self.blocked(ip);
+        if blocked {
+            self.refused.fetch_add(1, Ordering::Relaxed);
+        }
+        blocked
     }
 
     /// Whether a torrent with `peers` connections may open another one.

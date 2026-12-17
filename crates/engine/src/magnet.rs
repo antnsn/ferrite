@@ -290,6 +290,9 @@ pub(crate) async fn run(job: Arc<MagnetJob>, ctx: Arc<Ctx>) -> Option<(Vec<u8>, 
                 let mut st = job.state.lock().unwrap();
                 while st.active < MAX_FETCHERS {
                     let Some(addr) = st.candidates.pop_front() else { break };
+                    if ctx.live.refuse(addr.ip()) {
+                        continue;
+                    }
                     st.active += 1;
                     let (job, ctx, done) = (job.clone(), ctx.clone(), done_tx.clone());
                     tokio::spawn(async move {

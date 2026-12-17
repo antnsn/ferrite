@@ -63,6 +63,10 @@ pub struct Connection {
     pub max_connections: u32,
     pub max_connections_per_torrent: u32,
     pub upnp: bool,
+    pub ip_filter_enabled: bool,
+    pub ip_filter_path: PathBuf,
+    /// Addresses, CIDR blocks and `from-to` ranges, separated by commas.
+    pub banned_ips: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -73,6 +77,42 @@ pub struct Speed {
     pub use_alt_limits: bool,
     pub alt_download_limit: u32,
     pub alt_upload_limit: u32,
+    pub schedule_enabled: bool,
+    /// `HH:MM`, local time.
+    pub schedule_from: String,
+    pub schedule_to: String,
+    pub schedule_days: String,
+}
+
+impl Speed {
+    /// Whether the schedule wants the alternative limits at this moment.
+    /// `weekday` counts from Monday = 0, `minute` from midnight. A period
+    /// that crosses midnight belongs to the day it starts on; equal start
+    /// and end mean the whole day.
+    pub fn scheduled(&self, weekday: u8, minute: u16) -> bool {
+        let (Some(from), Some(to)) = (parse_time(&self.schedule_from), parse_time(&self.schedule_to)) else { return false };
+        let day_ok = |day: u8| match self.schedule_days.as_str() {
+            "weekdays" => day < 5,
+            "weekends" => day >= 5,
+            _ => true,
+        };
+        if from <= to {
+            day_ok(weekday) && (from == to || (from..to).contains(&minute))
+        } else {
+            (minute >= from && day_ok(weekday)) || (minute < to && day_ok((weekday + 6) % 7))
+        }
+    }
+}
+
+/// Minutes since midnight for `H:MM` or `HH:MM`.
+pub fn parse_time(text: &str) -> Option<u16> {
+    let (h, m) = text.trim().split_once(':')?;
+    let digits = |s: &str, max: usize| (1..=max).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(h, 2) || !digits(m, 2) || m.len() != 2 {
+        return None;
+    }
+    let (h, m): (u16, u16) = (h.parse().ok()?, m.parse().ok()?);
+    (h < 24 && m < 60).then_some(h * 60 + m)
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -145,12 +185,30 @@ impl Default for Downloads {
 }
 impl Default for Connection {
     fn default() -> Self {
-        Connection { listen_port: 13003, max_connections: 500, max_connections_per_torrent: 60, upnp: true }
+        Connection {
+            listen_port: 13003,
+            max_connections: 500,
+            max_connections_per_torrent: 60,
+            upnp: true,
+            ip_filter_enabled: false,
+            ip_filter_path: Paths::detect().state_dir.join("ipfilter.dat"),
+            banned_ips: String::new(),
+        }
     }
 }
 impl Default for Speed {
     fn default() -> Self {
-        Speed { download_limit: 0, upload_limit: 0, use_alt_limits: false, alt_download_limit: 1024, alt_upload_limit: 256 }
+        Speed {
+            download_limit: 0,
+            upload_limit: 0,
+            use_alt_limits: false,
+            alt_download_limit: 1024,
+            alt_upload_limit: 256,
+            schedule_enabled: false,
+            schedule_from: "08:00".into(),
+            schedule_to: "20:00".into(),
+            schedule_days: "daily".into(),
+        }
     }
 }
 impl Default for BitTorrent {
@@ -230,6 +288,8 @@ pub enum Kind {
     Path,
     /// Free text; may be empty.
     Text,
+    /// A time of day, `HH:MM`.
+    Time,
     Choice(&'static [&'static str]),
 }
 
@@ -285,11 +345,18 @@ pub const FIELDS: &[Field] = &[
     Field { key: "connection.max_connections", label: "Global connection limit", help: "Peer connections across all torrents.", kind: Kind::Int { min: 0, max: 100_000, unit: "", zero: Some("Unlimited") }, restart: false, user_only: false },
     Field { key: "connection.max_connections_per_torrent", label: "Connections per torrent", help: "Peer connections a single torrent may hold.", kind: Kind::Int { min: 1, max: 5000, unit: "", zero: None }, restart: false, user_only: false },
     Field { key: "connection.upnp", label: "Port forwarding (UPnP)", help: "Ask the router to forward the listening port, so peers can reach you.", kind: Kind::Bool, restart: false, user_only: false },
+    Field { key: "connection.ip_filter_enabled", label: "Use an IP filter file", help: "Refuse peers whose address is on a blocklist.", kind: Kind::Bool, restart: false, user_only: false },
+    Field { key: "connection.ip_filter_path", label: "IP filter file", help: "A blocklist in eMule (.dat), PeerGuardian (.p2p) or plain format (addresses, CIDR blocks, from-to ranges). Read again when the file changes.", kind: Kind::Path, restart: false, user_only: false },
+    Field { key: "connection.banned_ips", label: "Banned addresses", help: "Always refused, with or without a filter file. Addresses, CIDR blocks or from-to ranges, separated by commas.", kind: Kind::Text, restart: false, user_only: false },
     Field { key: "speed.download_limit", label: "Download limit", help: "Global download rate.", kind: RATE, restart: false, user_only: false },
     Field { key: "speed.upload_limit", label: "Upload limit", help: "Global upload rate.", kind: RATE, restart: false, user_only: false },
     Field { key: "speed.use_alt_limits", label: "Use alternative limits", help: "Switch to the second pair of limits below, e.g. while working.", kind: Kind::Bool, restart: false, user_only: false },
     Field { key: "speed.alt_download_limit", label: "Alternative download limit", help: "Download rate while alternative limits are on.", kind: RATE, restart: false, user_only: false },
     Field { key: "speed.alt_upload_limit", label: "Alternative upload limit", help: "Upload rate while alternative limits are on.", kind: RATE, restart: false, user_only: false },
+    Field { key: "speed.schedule_enabled", label: "Schedule the alternative limits", help: "Switch the alternative limits on and off at the times below. You can still flip them by hand in between.", kind: Kind::Bool, restart: false, user_only: false },
+    Field { key: "speed.schedule_from", label: "From", help: "When the alternative limits come on. Local time, HH:MM.", kind: Kind::Time, restart: false, user_only: false },
+    Field { key: "speed.schedule_to", label: "To", help: "When they go off again. Earlier than the start means the next morning.", kind: Kind::Time, restart: false, user_only: false },
+    Field { key: "speed.schedule_days", label: "Days", help: "The days the schedule runs.", kind: Kind::Choice(&["daily", "weekdays", "weekends"]), restart: false, user_only: false },
     Field { key: "bittorrent.dht", label: "DHT", help: "Find peers without a tracker through the distributed hash table.", kind: Kind::Bool, restart: true, user_only: false },
     Field { key: "bittorrent.pex", label: "Peer exchange (PeX)", help: "Learn about more peers from the ones already connected.", kind: Kind::Bool, restart: false, user_only: false },
     Field { key: "bittorrent.ratio_limit_enabled", label: "Stop seeding at ratio", help: "Pause a finished torrent once it has uploaded enough.", kind: Kind::Bool, restart: false, user_only: false },
@@ -443,6 +510,10 @@ impl Config {
                 toml::Value::String(text.to_string())
             }
             Kind::Text => toml::Value::String(text.to_string()),
+            Kind::Time => {
+                let minutes = parse_time(text).ok_or_else(|| format!("{key}: expected a time such as 08:30"))?;
+                toml::Value::String(format!("{:02}:{:02}", minutes / 60, minutes % 60))
+            }
             Kind::Choice(options) => {
                 let lower = text.to_ascii_lowercase();
                 if !options.contains(&lower.as_str()) {
@@ -470,6 +541,7 @@ impl Config {
                 Kind::Float { min, max } => current.parse::<f64>().is_ok_and(|n| (min..=max).contains(&n)),
                 Kind::Choice(options) => options.contains(&current.as_str()),
                 Kind::Path => !current.is_empty(),
+                Kind::Time => parse_time(&current).is_some(),
                 Kind::Bool | Kind::Text => true,
             };
             if valid {
@@ -630,6 +702,37 @@ mod tests {
         assert_eq!(cfg.settings().upload_limit, 256 * 1024);
         assert_eq!(cfg.settings().ratio_limit, None);
         assert!(Config::parse("[speed\n").is_err());
+    }
+
+    #[test]
+    fn speed_schedule() {
+        let mut cfg = Config::default();
+        cfg.set("speed.schedule_from", "8:05").unwrap();
+        assert_eq!(cfg.speed.schedule_from, "08:05");
+        for bad in ["24:00", "12:60", "noon", "12", "1:2", "-1:00"] {
+            assert!(cfg.set("speed.schedule_to", bad).is_err(), "{bad}");
+        }
+        assert_eq!(Config::parse("[speed]\nschedule_to = \"25:99\"\n").unwrap().speed.schedule_to, "20:00");
+
+        // 08:05 to 20:00, every day.
+        let s = &cfg.speed;
+        assert!(!s.scheduled(0, 8 * 60 + 4) && s.scheduled(0, 8 * 60 + 5) && s.scheduled(6, 19 * 60 + 59) && !s.scheduled(6, 20 * 60));
+        cfg.set("speed.schedule_days", "weekdays").unwrap();
+        assert!(cfg.speed.scheduled(4, 12 * 60) && !cfg.speed.scheduled(5, 12 * 60));
+
+        // Across midnight: Friday night runs into Saturday morning, and
+        // Sunday night does not start one.
+        cfg.set("speed.schedule_from", "22:00").unwrap();
+        cfg.set("speed.schedule_to", "06:00").unwrap();
+        let s = &cfg.speed;
+        assert!(s.scheduled(4, 23 * 60) && s.scheduled(5, 5 * 60) && !s.scheduled(5, 6 * 60));
+        assert!(!s.scheduled(5, 23 * 60) && !s.scheduled(6, 23 * 60) && !s.scheduled(0, 60) && s.scheduled(1, 60));
+        cfg.set("speed.schedule_days", "weekends").unwrap();
+        assert!(cfg.speed.scheduled(6, 23 * 60) && cfg.speed.scheduled(0, 60) && !cfg.speed.scheduled(5, 60));
+
+        // The same time twice is the whole day.
+        cfg.set("speed.schedule_to", "22:00").unwrap();
+        assert!(cfg.speed.scheduled(5, 0) && cfg.speed.scheduled(6, 1439) && !cfg.speed.scheduled(2, 600));
     }
 
     #[test]

@@ -154,7 +154,7 @@ impl SettingsPage {
                 let unit_w = if unit.is_empty() { 0.0 } else { 52.0 };
                 Rect::new(row.right() - unit_w - 110.0, mid, 110.0, FIELD_H)
             }
-            Kind::Float { .. } => Rect::new(row.right() - 110.0, mid, 110.0, FIELD_H),
+            Kind::Float { .. } | Kind::Time => Rect::new(row.right() - 110.0, mid, 110.0, FIELD_H),
             Kind::Path => {
                 let w = (row.w * 0.5).clamp(160.0, 340.0);
                 Rect::new(row.right() - 96.0 - w, mid, w, FIELD_H)
@@ -342,6 +342,7 @@ impl SettingsPage {
             let ok = match kind {
                 Kind::Int { .. } => c.is_ascii_digit(),
                 Kind::Float { .. } => c.is_ascii_digit() || ((c == '.' || c == ',') && !edit.text.contains(['.', ','])),
+                Kind::Time => c.is_ascii_digit() || (c == ':' && !edit.text.contains(':')),
                 _ => true,
             };
             let limit = if matches!(kind, Kind::Path | Kind::Text) { 1024 } else { 9 };
@@ -468,7 +469,7 @@ impl SettingsPage {
                         clipped(s, title_case(option), seg, TEXT_SMALL, color, font, Align::Center);
                     }
                 }
-                Kind::Int { .. } | Kind::Float { .. } | Kind::Path | Kind::Text => {
+                Kind::Int { .. } | Kind::Float { .. } | Kind::Path | Kind::Text | Kind::Time => {
                     let border = if editing.is_some() {
                         th.accent
                     } else if hover == Hit::Control(i) {

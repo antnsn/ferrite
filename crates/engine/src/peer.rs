@@ -41,6 +41,9 @@ type Flow = Result<(), Disconnect>;
 
 pub(crate) async fn connect_outgoing(t: Arc<Torrent>, ctx: Arc<Ctx>, addr: SocketAddr) {
     let attempt = timeout(CONNECT_TIMEOUT, async {
+        if ctx.live.refuse(addr.ip()) {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
         let mut stream = TcpStream::connect(addr).await?;
         stream.write_all(&Handshake::encode(&t.meta.info_hash, &ctx.peer_id)).await?;
         let hs = Handshake::read(&mut stream).await?;
@@ -406,7 +409,7 @@ impl Peer {
         self.pipeline =
             ((self.rate / BLOCK_SIZE as f64 * 2.0) as usize).clamp(MIN_PIPELINE, MAX_PIPELINE).min(self.their_reqq);
 
-        if self.last_recv.elapsed() > IDLE_TIMEOUT {
+        if self.last_recv.elapsed() > IDLE_TIMEOUT || self.ctx.live.blocked(self.addr.ip()) {
             return Err(Disconnect);
         }
         if self.pending > 0 && self.last_block.elapsed() > SNUB_TIMEOUT {

@@ -71,7 +71,7 @@ characters.
 
 | Method | Parameters | Result |
 | --- | --- | --- |
-| `status` | none | version, `listen_port`, `dht_nodes`, `connections`, `port_forwarding`, total rates, `config_file` |
+| `status` | none | version, `listen_port`, `dht_nodes`, `connections`, `port_forwarding`, total rates, `alt_limits`, `ip_filter` (`enabled`, `ranges`, `refused`, `error`), `config_file` |
 | `torrents.list` | `state`, `category`, `tag` (optional filters) | array of torrents, in queue order |
 | `torrents.get` | `hash` | one torrent |
 | `torrents.inspect` | `data_base64` (a `.torrent` file) | name, size, files, default save path; adds nothing |
@@ -143,6 +143,21 @@ limits in KiB/s. What happens at a seeding limit is the setting
 With `downloads.incomplete_path_enabled` on, a new torrent downloads in
 `downloads.incomplete_path` and is moved when complete. Until then
 `save_path` is where it will end up and `download_path` where it is now.
+
+The IP filter and the speed schedule are plain settings (`settings.set`):
+
+| Setting | Meaning |
+| --- | --- |
+| `connection.ip_filter_enabled`, `connection.ip_filter_path` | Refuse peers on a blocklist: eMule `.dat` (`from - to , level , name`; levels above 127 are allowed), PeerGuardian `.p2p` (`name:from-to`), or plain addresses, CIDR blocks and `from-to` ranges, IPv4 and IPv6. Read again when the file changes. |
+| `connection.banned_ips` | The same plain entries, comma separated; refused with or without a file. |
+| `speed.use_alt_limits` | The alternative limits are in force. |
+| `speed.schedule_enabled`, `speed.schedule_from`, `speed.schedule_to`, `speed.schedule_days` | Switch `use_alt_limits` on at `from` and off at `to` (local time, `HH:MM`; a period may cross midnight), on `daily`, `weekdays` or `weekends`. The switch happens at the boundary only, so a change made by hand holds until the next one. |
+
+A blocked address is refused both ways, and a connected peer is dropped
+within a second of its address being blocked. `status` reports the number
+of ranges in force, the connections refused, and `error` if the file could
+not be read or had lines that were not understood. The filter does not yet
+cover DHT traffic or trackers.
 
 ## Adding a method
 
