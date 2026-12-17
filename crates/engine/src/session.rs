@@ -515,7 +515,7 @@ impl Session {
             torrents.remove(pos)
         };
         if let Entry::Torrent(t) = &entry {
-            t.removed.store(true, Ordering::Relaxed);
+            t.retire();
         }
         entry.control().send_replace(Control::Stop);
         self.inner.queue_changed();
@@ -620,7 +620,7 @@ impl Session {
         let mut torrents = self.inner.torrents.lock().unwrap();
         let pos = torrents.iter().position(|e| matches!(e, Entry::Torrent(t) if Arc::ptr_eq(t, old)))?;
         // The old one must not write resume data over its successor's.
-        old.removed.store(true, Ordering::Relaxed);
+        old.retire();
         old.control.send_replace(Control::Stop);
         let skip = old.state.lock().unwrap().skip.clone();
         let uploaded = old.uploaded.load(Ordering::Relaxed);

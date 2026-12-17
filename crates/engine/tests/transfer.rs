@@ -67,7 +67,8 @@ async fn single_file_transfer_and_resume() {
     restored.remove(&hash, true).unwrap();
     tokio::time::sleep(Duration::from_millis(900)).await;
     assert!(!leech_dir.path().join("data.bin").exists());
-    assert_eq!(std::fs::read_dir(state_dir.path()).unwrap().count(), 0);
+    let left: Vec<_> = std::fs::read_dir(state_dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert!(left.is_empty(), "left in the state directory: {left:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

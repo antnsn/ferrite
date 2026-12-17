@@ -375,6 +375,9 @@ pub(crate) struct Torrent {
     /// Indices of newly verified pieces, fanned out to every peer task.
     pub have_tx: broadcast::Sender<u32>,
     pub removed: AtomicBool,
+    /// Held while resume data is written, so that a removal cannot slip in
+    /// between the check of `removed` and the write.
+    pub saving: Mutex<()>,
     pub downloaded: AtomicU64,
     pub uploaded: AtomicU64,
     pub down_rate: AtomicU64,
@@ -427,6 +430,13 @@ impl Resume {
 }
 
 impl Torrent {
+    /// From now on this torrent writes no resume data. Returns once any
+    /// write already under way has finished.
+    pub fn retire(&self) {
+        let _saving = self.saving.lock().unwrap();
+        self.removed.store(true, Ordering::Relaxed);
+    }
+
     pub fn new(meta: Metainfo, save_dir: PathBuf, have: Option<Bitfield>, paused: bool, uploaded: u64) -> (Self, bool) {
         let need_check = have.is_none();
         let state = State::new(&meta, have, need_check);
@@ -440,6 +450,7 @@ impl Torrent {
             complete: watch::Sender::new(complete),
             have_tx: broadcast::channel(1024).0,
             removed: AtomicBool::new(false),
+            saving: Mutex::new(()),
             downloaded: AtomicU64::new(0),
             uploaded: AtomicU64::new(uploaded),
             down_rate: AtomicU64::new(0),
@@ -457,6 +468,7 @@ impl Torrent {
 
     pub fn save_resume(&self, ctx: &Ctx) {
         let Some(dir) = &ctx.state_dir else { return };
+        let _saving = self.saving.lock().unwrap();
         if self.removed.load(Ordering::Relaxed) {
             return;
         }
