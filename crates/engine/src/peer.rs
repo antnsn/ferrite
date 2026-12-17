@@ -9,9 +9,7 @@ use std::time::{Duration, Instant};
 
 use ferrite_bencode::Value;
 use sha1::{Digest, Sha1};
-use tokio::io::AsyncWriteExt;
-use tokio::net::TcpStream;
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use crate::mse::{Secured, SecuredRead, SecuredWrite};
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::{MissedTickBehavior, interval, timeout};
 
@@ -40,18 +38,13 @@ struct Disconnect;
 type Flow = Result<(), Disconnect>;
 
 pub(crate) async fn connect_outgoing(t: Arc<Torrent>, ctx: Arc<Ctx>, addr: SocketAddr) {
-    let attempt = timeout(CONNECT_TIMEOUT, async {
-        if ctx.live.refuse(addr.ip()) {
-            return Err(std::io::ErrorKind::PermissionDenied.into());
-        }
-        let mut stream = ctx.live.dial(addr).await?;
-        stream.write_all(&Handshake::encode(&t.meta.info_hash, &ctx.peer_id)).await?;
-        let hs = Handshake::read(&mut stream).await?;
-        Ok::<_, std::io::Error>((stream, hs))
-    })
-    .await;
+    let attempt = if ctx.live.refuse(addr.ip()) {
+        Err(std::io::ErrorKind::PermissionDenied.into())
+    } else {
+        crate::mse::connect(&ctx, addr, &t.meta.info_hash, CONNECT_TIMEOUT).await
+    };
     t.state.lock().unwrap().connecting -= 1;
-    if let Ok(Ok((stream, hs))) = attempt {
+    if let Ok((stream, hs)) = attempt {
         if hs.info_hash == t.meta.info_hash && hs.peer_id != ctx.peer_id {
             run_peer(t.clone(), ctx.clone(), stream, addr, &hs, true).await;
         }
@@ -60,7 +53,7 @@ pub(crate) async fn connect_outgoing(t: Arc<Torrent>, ctx: Arc<Ctx>, addr: Socke
     t.state.lock().unwrap().known.remove(&addr);
 }
 
-async fn read_loop(rd: OwnedReadHalf, tx: mpsc::Sender<Message>) {
+async fn read_loop(rd: SecuredRead, tx: mpsc::Sender<Message>) {
     // Buffered: a 16 KiB block would otherwise cost two receive syscalls.
     let mut rd = tokio::io::BufReader::with_capacity(64 * 1024, rd);
     while let Ok(msg) = Message::read(&mut rd).await {
@@ -70,7 +63,7 @@ async fn read_loop(rd: OwnedReadHalf, tx: mpsc::Sender<Message>) {
     }
 }
 
-async fn write_loop(mut wr: OwnedWriteHalf, mut rx: mpsc::Receiver<Message>) {
+async fn write_loop(mut wr: SecuredWrite, mut rx: mpsc::Receiver<Message>) {
     let mut buf = Vec::with_capacity(32 * 1024);
     while let Some(msg) = rx.recv().await {
         buf.clear();
@@ -82,7 +75,7 @@ async fn write_loop(mut wr: OwnedWriteHalf, mut rx: mpsc::Receiver<Message>) {
                 Err(_) => break,
             }
         }
-        if wr.write_all(&buf).await.is_err() {
+        if wr.send(&mut buf).await.is_err() {
             break;
         }
     }
@@ -119,14 +112,13 @@ struct Peer {
 pub(crate) async fn run_peer(
     t: Arc<Torrent>,
     ctx: Arc<Ctx>,
-    stream: TcpStream,
+    stream: Secured,
     addr: SocketAddr,
     hs: &Handshake,
     outgoing: bool,
 ) {
-    let _ = stream.set_nodelay(true);
     ctx.live.connections.fetch_add(1, Ordering::Relaxed);
-    let (rd, wr) = stream.into_split();
+    let (rd, wr) = stream.split();
     let (out_tx, out_rx) = mpsc::channel::<Message>(256);
     let (in_tx, mut in_rx) = mpsc::channel::<Message>(64);
     let writer = tokio::spawn(write_loop(wr, out_rx));

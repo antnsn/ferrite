@@ -11,6 +11,8 @@ tokio.workspace = true
 sha1 = "0.10"
 thiserror = "2"
 fastrand = "2"
+getrandom = "0.2"
+num-bigint = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks"] }
 
 [dev-dependencies]

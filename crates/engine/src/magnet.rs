@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use ferrite_bencode::Value;
 use sha1::{Digest, Sha1};
-use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 
@@ -17,7 +16,7 @@ use crate::dht::Dht;
 use crate::metainfo::InfoHash;
 use crate::torrent::{Control, Ctx};
 use crate::tracker::{AnnounceParams, Event};
-use crate::wire::{Handshake, Message};
+use crate::wire::Message;
 use crate::{BLOCK_SIZE, Error};
 
 /// Refuse absurd metadata sizes a malicious peer might advertise.
@@ -129,18 +128,15 @@ impl Magnet {
 /// Connect to one peer and download the whole info dictionary from it.
 /// Returns it only if it hashes to `info_hash`.
 async fn fetch_metadata(ctx: &Ctx, addr: SocketAddr, info_hash: InfoHash) -> Option<Vec<u8>> {
-    let peer_id = ctx.peer_id;
     const UT_METADATA: u8 = 1;
     let exchange = async {
-        let mut s = timeout(Duration::from_secs(8), ctx.live.dial(addr)).await.ok()?.ok()?;
-        s.write_all(&Handshake::encode(&info_hash, &peer_id)).await.ok()?;
-        let hs = Handshake::read(&mut s).await.ok()?;
+        let (mut s, hs) = crate::mse::connect(ctx, addr, &info_hash, Duration::from_secs(8)).await.ok()?;
         if hs.info_hash != info_hash || !hs.supports_extensions() {
             return None;
         }
         let mut out = Vec::new();
         Message::Extended { id: 0, payload: b"d1:md11:ut_metadatai1eee".to_vec() }.encode(&mut out);
-        s.write_all(&out).await.ok()?;
+        s.send(&out).await.ok()?;
 
         let mut buf: Vec<u8> = Vec::new();
         let mut got: Vec<bool> = Vec::new();
@@ -160,7 +156,7 @@ async fn fetch_metadata(ctx: &Ctx, addr: SocketAddr, info_hash: InfoHash) -> Opt
                         let payload = format!("d8:msg_typei0e5:piecei{piece}ee").into_bytes();
                         Message::Extended { id: their_id as u8, payload }.encode(&mut out);
                     }
-                    s.write_all(&out).await.ok()?;
+                    s.send(&out).await.ok()?;
                 }
                 Message::Extended { id: UT_METADATA, payload } => {
                     let (d, used) = ferrite_bencode::decode_prefix(&payload).ok()?;

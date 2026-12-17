@@ -247,6 +247,8 @@ fn preferences(ctrl: &Controller) -> Value {
         "max_active_downloads": cfg.bittorrent.max_active_downloads,
         "max_active_uploads": cfg.bittorrent.max_active_uploads,
         "max_active_torrents": cfg.bittorrent.max_active_torrents,
+        // 0 = allow, 1 = require, 2 = disable.
+        "encryption": match cfg.bittorrent.encryption.as_str() { "require" => 1, "disable" => 2, _ => 0 },
         "dht": cfg.bittorrent.dht,
         "pex": cfg.bittorrent.pex,
         "listen_port": ctrl.session.listen_port(),

@@ -911,7 +911,7 @@ async fn queue_loop(inner: std::sync::Weak<Inner>, mut stop: tokio::sync::watch:
 async fn accept_loop(inner: Arc<Inner>, listener: std::net::TcpListener) {
     let Ok(listener) = TcpListener::from_std(listener) else { return };
     loop {
-        let Ok((mut stream, addr)) = listener.accept().await else {
+        let Ok((stream, addr)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(200)).await;
             continue;
         };
@@ -921,8 +921,9 @@ async fn accept_loop(inner: Arc<Inner>, listener: std::net::TcpListener) {
         }
         let inner = inner.clone();
         tokio::spawn(async move {
-            let Ok(Ok(hs)) = timeout(Duration::from_secs(10), Handshake::read(&mut stream)).await
-            else {
+            let hashes: Vec<InfoHash> = inner.torrents.lock().unwrap().iter().map(|e| *e.hash()).collect();
+            let policy = inner.ctx.live.encryption();
+            let Ok(Ok((mut stream, hs))) = timeout(Duration::from_secs(10), crate::mse::accept(stream, policy, &hashes)).await else {
                 return;
             };
             let Some(t) = inner.find_torrent(&hs.info_hash) else { return };
@@ -935,9 +936,8 @@ async fn accept_loop(inner: Arc<Inner>, listener: std::net::TcpListener) {
                     return;
                 }
             }
-            use tokio::io::AsyncWriteExt;
             let reply = Handshake::encode(&t.meta.info_hash, &inner.ctx.peer_id);
-            if stream.write_all(&reply).await.is_err() {
+            if stream.send(&reply).await.is_err() {
                 return;
             }
             peer::run_peer(t, inner.ctx.clone(), stream, addr, &hs, false).await;

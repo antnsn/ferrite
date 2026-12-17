@@ -7,6 +7,7 @@ mod hooks;
 pub mod ipfilter;
 pub mod magnet;
 pub mod metainfo;
+mod mse;
 pub mod natpmp;
 mod peer;
 pub mod proxy;
@@ -23,7 +24,7 @@ pub use metainfo::{InfoHash, Metainfo, create_torrent};
 pub use magnet::Magnet;
 pub use session::{AddOptions, QueueMove, Session, SessionConfig, TorrentFile, TorrentState, TorrentStatus};
 pub use proxy::{Proxy, ProxyKind};
-pub use settings::Settings;
+pub use settings::{Encryption, Settings};
 pub use upnp::PortForward;
 
 /// Size of a request block; the de-facto standard every client uses.

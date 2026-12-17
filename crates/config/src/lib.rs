@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use ferrite_engine::{ProxyKind, SessionConfig, Settings};
+use ferrite_engine::{Encryption, ProxyKind, SessionConfig, Settings};
 use serde::{Deserialize, Serialize};
 
 pub const FILE_NAME: &str = "config.toml";
@@ -140,6 +140,7 @@ pub fn parse_time(text: &str) -> Option<u16> {
 pub struct BitTorrent {
     pub dht: bool,
     pub pex: bool,
+    pub encryption: String,
     pub ratio_limit_enabled: bool,
     pub ratio_limit: f64,
     pub seed_time_limit_enabled: bool,
@@ -236,6 +237,7 @@ impl Default for BitTorrent {
         BitTorrent {
             dht: true,
             pex: true,
+            encryption: "allow".into(),
             ratio_limit_enabled: false,
             ratio_limit: 2.0,
             seed_time_limit_enabled: false,
@@ -388,6 +390,7 @@ pub const FIELDS: &[Field] = &[
     Field { key: "speed.schedule_days", label: "Days", help: "The days the schedule runs.", kind: Kind::Choice(&["daily", "weekdays", "weekends"]), restart: false, user_only: false },
     Field { key: "bittorrent.dht", label: "DHT", help: "Find peers without a tracker through the distributed hash table.", kind: Kind::Bool, restart: true, user_only: false },
     Field { key: "bittorrent.pex", label: "Peer exchange (PeX)", help: "Learn about more peers from the ones already connected.", kind: Kind::Bool, restart: false, user_only: false },
+    Field { key: "bittorrent.encryption", label: "Protocol encryption", help: "Hide BitTorrent traffic from networks that throttle it. Allow: use it where the peer can. Require: only encrypted peers. Disable: never.", kind: Kind::Choice(&["allow", "require", "disable"]), restart: false, user_only: false },
     Field { key: "bittorrent.ratio_limit_enabled", label: "Stop seeding at ratio", help: "Pause a finished torrent once it has uploaded enough.", kind: Kind::Bool, restart: false, user_only: false },
     Field { key: "bittorrent.ratio_limit", label: "Share ratio limit", help: "Uploaded divided by the torrent's size.", kind: Kind::Float { min: 0.0, max: 9999.0 }, restart: false, user_only: false },
     Field { key: "bittorrent.seed_time_limit_enabled", label: "Stop seeding after a time", help: "Pause a finished torrent once it has seeded this long.", kind: Kind::Bool, restart: false, user_only: false },
@@ -622,6 +625,11 @@ impl Config {
             max_active_uploads: self.bittorrent.max_active_uploads as usize,
             max_active_torrents: self.bittorrent.max_active_torrents as usize,
             upnp: self.connection.upnp,
+            encryption: match self.bittorrent.encryption.as_str() {
+                "require" => Encryption::Require,
+                "disable" => Encryption::Disable,
+                _ => Encryption::Allow,
+            },
             proxy: self.proxy.engine(),
             proxy_peers: self.proxy.peers,
             proxy_only: self.proxy.only,

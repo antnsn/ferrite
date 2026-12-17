@@ -26,6 +26,7 @@ All three share the same engine, the same `config.toml` and the same control API
 - Queueing (maximum active downloads / uploads / torrents), in an order you control
 - Global speed limits with an alternative set that can follow a schedule,
   limits per torrent, connection limits
+- Protocol encryption (MSE/PE): allowed, required or off
 - IP filtering: blocklists in eMule, PeerGuardian or plain format, plus
   addresses you ban yourself
 - Categories with their own save path, and tags

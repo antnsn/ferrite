@@ -162,6 +162,11 @@ bypasses the proxy. All `proxy.*` settings are user-only: a client that
 could change them could point the traffic, and the password, somewhere
 else. The password is never returned by `settings.get`.
 
+`bittorrent.encryption` is `allow` (encrypted handshake first, plain as a
+fallback, either accepted), `require` (RC4 both ways, nothing else) or
+`disable`. With `allow` the handshake is obfuscated but the payload stays
+plain when the peer agrees, so it costs no throughput.
+
 `connection.upnp` forwards the listening port with UPnP and, when no UPnP
 router answers, NAT-PMP; `status.port_forwarding.method` says which.
 

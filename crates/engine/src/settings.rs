@@ -9,6 +9,20 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
+/// Protocol encryption: whether the BitTorrent handshake is hidden and the
+/// stream encrypted, to get past traffic shaping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Encryption {
+    /// Try encrypted first and fall back to plain; accept both. The payload
+    /// stays plain where the peer agrees, which costs nothing.
+    #[default]
+    Allow,
+    /// Only fully encrypted connections, in and out.
+    Require,
+    /// Only plain connections.
+    Disable,
+}
+
 /// Everything here takes effect immediately when passed to
 /// [`Session::apply_settings`](crate::Session::apply_settings).
 #[derive(Clone, Debug, PartialEq)]
@@ -42,6 +56,7 @@ pub struct Settings {
     pub max_active_torrents: usize,
     /// Ask the router (UPnP, else NAT-PMP) to forward the listening port.
     pub upnp: bool,
+    pub encryption: Encryption,
     /// HTTP trackers are reached through this proxy.
     pub proxy: Option<crate::Proxy>,
     /// Peer connections go through the proxy too.
@@ -70,6 +85,7 @@ impl Settings {
             max_active_uploads: 0,
             max_active_torrents: 0,
             upnp: false,
+            encryption: Encryption::Allow,
             proxy: None,
             proxy_peers: true,
             proxy_only: false,
@@ -148,6 +164,7 @@ pub(crate) struct Live {
     /// proxy settings make no sense, so that nothing goes out unproxied.
     proxied_http: RwLock<Option<Result<reqwest::Client, String>>>,
     proxy_only: AtomicBool,
+    encryption: std::sync::atomic::AtomicU8,
     /// Connections refused because of the filter.
     pub refused: AtomicU64,
 }
@@ -171,6 +188,7 @@ impl Live {
             peer_proxy: RwLock::new(None),
             proxied_http: RwLock::new(None),
             proxy_only: AtomicBool::new(false),
+            encryption: std::sync::atomic::AtomicU8::new(0),
         };
         live.set_proxy(&settings);
         live.apply(settings);
@@ -187,6 +205,7 @@ impl Live {
         let milli = s.ratio_limit.filter(|r| *r > 0.0).map_or(0, |r| (r * 1000.0) as u64);
         self.ratio_limit_milli.store(milli, Ordering::Relaxed);
         self.seed_time_limit_secs.store(s.seed_time_limit.map_or(0, |d| d.as_secs().max(1)), Ordering::Relaxed);
+        self.encryption.store(s.encryption as u8, Ordering::Relaxed);
         let proxy_changed = {
             let old = self.settings.lock().unwrap();
             (&old.proxy, old.proxy_peers, old.proxy_only) != (&s.proxy, s.proxy_peers, s.proxy_only)
@@ -215,6 +234,14 @@ impl Live {
                 .build()
                 .map_err(|e| e.to_string())
         });
+    }
+
+    pub fn encryption(&self) -> Encryption {
+        match self.encryption.load(Ordering::Relaxed) {
+            1 => Encryption::Require,
+            2 => Encryption::Disable,
+            _ => Encryption::Allow,
+        }
     }
 
     /// Whether everything must go through the proxy.
