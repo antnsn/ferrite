@@ -9,9 +9,13 @@
 
 pub mod mcp;
 pub mod server;
+mod qbit;
 pub mod web;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+const LABELS_FILE: &str = "labels.json";
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
@@ -31,6 +35,72 @@ pub struct Controller {
     generation: AtomicU64,
     /// Calls to [`Controller::tick`], to pace the slower chores.
     ticks: AtomicU64,
+    labels: Mutex<Labels>,
+}
+
+/// Seeding limits one torrent was given by a client such as Sonarr.
+/// For each: `None` follows the settings, `Some(None)` means no limit.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ShareLimits {
+    pub ratio: Option<Option<f64>>,
+    pub seed_minutes: Option<Option<u64>>,
+}
+
+/// Categories and what else the control layer remembers per torrent. Kept
+/// outside the engine, in `labels.json`, keyed by info-hash, so it follows a
+/// magnet link through to the finished torrent.
+#[derive(Default)]
+struct Labels {
+    /// Category name -> save path ("" = the default save path).
+    categories: BTreeMap<String, String>,
+    torrents: BTreeMap<String, Label>,
+}
+
+#[derive(Default, Clone)]
+struct Label {
+    category: String,
+    limits: ShareLimits,
+}
+
+impl Labels {
+    fn load(path: &Path) -> Labels {
+        let mut labels = Labels::default();
+        let Some(v) = std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { return labels };
+        for (name, save) in v["categories"].as_object().into_iter().flatten() {
+            labels.categories.insert(name.clone(), save.as_str().unwrap_or("").to_string());
+        }
+        let limit = |v: &Value| match v {
+            Value::Null => None,
+            v => Some(v.as_f64().filter(|n| *n >= 0.0)),
+        };
+        for (hash, t) in v["torrents"].as_object().into_iter().flatten() {
+            let limits = ShareLimits { ratio: limit(&t["ratio_limit"]), seed_minutes: limit(&t["seed_minutes"]).map(|m| m.map(|m| m as u64)) };
+            labels.torrents.insert(hash.clone(), Label { category: t["category"].as_str().unwrap_or("").to_string(), limits });
+        }
+        labels
+    }
+
+    fn save(&self, path: &Path) {
+        // -1 stands for "no limit", null for "follow the settings".
+        let limit = |l: Option<Option<f64>>| match l {
+            None => Value::Null,
+            Some(None) => json!(-1),
+            Some(Some(n)) => json!(n),
+        };
+        let torrents: serde_json::Map<String, Value> = self
+            .torrents
+            .iter()
+            .map(|(h, l)| {
+                let minutes = l.limits.seed_minutes.map(|m| m.map(|m| m as f64));
+                (h.clone(), json!({ "category": l.category, "ratio_limit": limit(l.limits.ratio), "seed_minutes": limit(minutes) }))
+            })
+            .collect();
+        let body = json!({ "categories": self.categories, "torrents": torrents });
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, serde_json::to_vec_pretty(&body).unwrap_or_default()).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
 }
 
 fn stamp_of(path: &Path) -> Option<SystemTime> {
@@ -40,7 +110,18 @@ fn stamp_of(path: &Path) -> Option<SystemTime> {
 impl Controller {
     pub fn new(session: Session, config: Config, path: PathBuf) -> Controller {
         let stamp = stamp_of(&path);
-        Controller { session, config: Mutex::new(config), path, stamp: Mutex::new(stamp), generation: AtomicU64::new(0), ticks: AtomicU64::new(0) }
+        let labels = session.state_dir().map(|d| Labels::load(&d.join(LABELS_FILE))).unwrap_or_default();
+        let ctrl = Controller {
+            session,
+            config: Mutex::new(config),
+            path,
+            stamp: Mutex::new(stamp),
+            generation: AtomicU64::new(0),
+            ticks: AtomicU64::new(0),
+            labels: Mutex::new(labels),
+        };
+        ctrl.apply_share_limits();
+        ctrl
     }
 
     pub fn config(&self) -> Config {
@@ -75,10 +156,110 @@ impl Controller {
     /// Returns true if the configuration changed.
     pub fn tick(&self) -> bool {
         let changed = self.reload_if_changed().unwrap_or(false);
-        if self.ticks.fetch_add(1, Ordering::Relaxed) % 4 == 0 {
+        let ticks = self.ticks.fetch_add(1, Ordering::Relaxed);
+        if ticks % 4 == 0 {
             self.scan_watch_folder();
+            // Limits given to a magnet link can only be applied once it is a torrent.
+            self.apply_share_limits();
+        }
+        if ticks % 120 == 60 {
+            self.prune_labels();
         }
         changed
+    }
+
+    fn save_labels(&self, labels: &Labels) {
+        if let Some(dir) = self.session.state_dir() {
+            labels.save(&dir.join(LABELS_FILE));
+        }
+    }
+
+    /// Categories and their save paths ("" = the default save path).
+    pub fn categories(&self) -> BTreeMap<String, String> {
+        self.labels.lock().unwrap().categories.clone()
+    }
+
+    pub fn create_category(&self, name: &str, save_path: &str) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() || name.len() > 100 || name.contains(['\\', '\n']) || name.starts_with('/') || name.ends_with('/') {
+            return Err("invalid category name".into());
+        }
+        let mut labels = self.labels.lock().unwrap();
+        labels.categories.insert(name.to_string(), save_path.trim().to_string());
+        self.save_labels(&labels);
+        Ok(())
+    }
+
+    /// Remove a category; torrents in it become uncategorized.
+    pub fn remove_category(&self, name: &str) {
+        let mut labels = self.labels.lock().unwrap();
+        labels.categories.remove(name);
+        for l in labels.torrents.values_mut().filter(|l| l.category == name) {
+            l.category.clear();
+        }
+        self.save_labels(&labels);
+    }
+
+    pub fn category_of(&self, hash: &InfoHash) -> String {
+        self.labels.lock().unwrap().torrents.get(&hex(hash)).map(|l| l.category.clone()).unwrap_or_default()
+    }
+
+    /// Put a torrent in a category ("" for none), creating the category if needed.
+    pub fn set_category(&self, hash: &InfoHash, category: &str) -> Result<(), String> {
+        let category = category.trim();
+        if !category.is_empty() && !self.labels.lock().unwrap().categories.contains_key(category) {
+            self.create_category(category, "")?;
+        }
+        let mut labels = self.labels.lock().unwrap();
+        labels.torrents.entry(hex(hash)).or_default().category = category.to_string();
+        self.save_labels(&labels);
+        Ok(())
+    }
+
+    /// Where a new torrent in `category` goes when no path was given.
+    pub fn category_save_path(&self, category: &str) -> Option<PathBuf> {
+        self.labels.lock().unwrap().categories.get(category).filter(|p| !p.is_empty()).map(PathBuf::from)
+    }
+
+    pub fn share_limits(&self, hash: &InfoHash) -> ShareLimits {
+        self.labels.lock().unwrap().torrents.get(&hex(hash)).map(|l| l.limits).unwrap_or_default()
+    }
+
+    pub fn set_share_limits(&self, hash: &InfoHash, limits: ShareLimits) {
+        {
+            let mut labels = self.labels.lock().unwrap();
+            labels.torrents.entry(hex(hash)).or_default().limits = limits;
+            self.save_labels(&labels);
+        }
+        self.apply_share_limits();
+    }
+
+    /// Hand the remembered limits to the engine, which does not persist them.
+    fn apply_share_limits(&self) {
+        let wanted: Vec<(String, ShareLimits)> = {
+            let labels = self.labels.lock().unwrap();
+            labels.torrents.iter().filter(|(_, l)| l.limits != ShareLimits::default()).map(|(h, l)| (h.clone(), l.limits)).collect()
+        };
+        if wanted.is_empty() {
+            return;
+        }
+        for t in self.session.torrents() {
+            if let Some((_, l)) = wanted.iter().find(|(h, _)| *h == hex(&t.info_hash)) {
+                let time = l.seed_minutes.map(|m| m.map(|m| std::time::Duration::from_secs(m * 60)));
+                let _ = self.session.set_share_limits(&t.info_hash, l.ratio, time);
+            }
+        }
+    }
+
+    /// Forget torrents that are no longer in the session.
+    fn prune_labels(&self) {
+        let live: std::collections::HashSet<String> = self.session.torrents().iter().map(|t| hex(&t.info_hash)).collect();
+        let mut labels = self.labels.lock().unwrap();
+        let before = labels.torrents.len();
+        labels.torrents.retain(|h, _| live.contains(h));
+        if labels.torrents.len() != before {
+            self.save_labels(&labels);
+        }
     }
 
     /// Add `.torrent` files dropped into the watched folder. Each file is
@@ -151,8 +332,9 @@ fn state_name(state: TorrentState) -> &'static str {
     }
 }
 
-fn torrent_json(t: &TorrentStatus) -> Value {
+fn torrent_json(ctrl: &Controller, t: &TorrentStatus) -> Value {
     json!({
+        "category": ctrl.category_of(&t.info_hash),
         "hash": hex(&t.info_hash),
         "name": t.name,
         "state": state_name(t.state),
@@ -266,6 +448,7 @@ pub fn call_as(ctrl: &Controller, method: &str, params: &Value, access: Access) 
             Ok(json!({
                 "version": env!("CARGO_PKG_VERSION"),
                 "listen_port": s.listen_port(),
+                "dht_port": s.dht_port(),
                 "dht_nodes": s.dht_nodes(),
                 "connections": s.connections(),
                 "port_forwarding": match s.port_forward() {
@@ -282,17 +465,19 @@ pub fn call_as(ctrl: &Controller, method: &str, params: &Value, access: Access) 
         }
         "torrents.list" => {
             let wanted = params.get("state").and_then(Value::as_str);
+            let category = params.get("category").and_then(Value::as_str);
             let list: Vec<Value> = s
                 .torrents()
                 .iter()
+                .filter(|t| category.is_none_or(|c| ctrl.category_of(&t.info_hash) == c))
                 .filter(|t| wanted.is_none_or(|w| state_name(t.state) == w))
-                .map(torrent_json)
+                .map(|t| torrent_json(ctrl, t))
                 .collect();
             Ok(Value::Array(list))
         }
         "torrents.get" => {
             let hash = find_hash(&s.torrents(), str_param(params, "hash")?)?;
-            Ok(torrent_json(&s.status(&hash).map_err(e)?))
+            Ok(torrent_json(ctrl, &s.status(&hash).map_err(e)?))
         }
         "torrents.inspect" => {
             let bytes = base64_decode(str_param(params, "data_base64")?).ok_or("data_base64 is not valid base64")?;
@@ -312,7 +497,10 @@ pub fn call_as(ctrl: &Controller, method: &str, params: &Value, access: Access) 
             }))
         }
         "torrents.add" => {
-            let save = params.get("save_path").and_then(Value::as_str).filter(|p| !p.is_empty()).map(PathBuf::from);
+            let category = params.get("category").and_then(Value::as_str).map(str::trim).filter(|c| !c.is_empty());
+            let save = params.get("save_path").and_then(Value::as_str).filter(|p| !p.is_empty()).map(PathBuf::from)
+                .or_else(|| category.and_then(|c| ctrl.category_save_path(c)));
+            let labelled = |hash: &InfoHash| category.map_or(Ok(()), |c| ctrl.set_category(hash, c));
             if let Some(data) = params.get("data_base64").and_then(Value::as_str) {
                 let bytes = base64_decode(data).ok_or("data_base64 is not valid base64")?;
                 let count = Metainfo::from_bytes(&bytes).map_err(e)?.files.len();
@@ -327,7 +515,8 @@ pub fn call_as(ctrl: &Controller, method: &str, params: &Value, access: Access) 
                     skip: (0..count).map(|i| skipped.contains(&i)).collect(),
                 };
                 let hash = s.add_torrent_with(&bytes, options).map_err(e)?;
-                return Ok(torrent_json(&s.status(&hash).map_err(e)?));
+                labelled(&hash)?;
+                return Ok(torrent_json(ctrl, &s.status(&hash).map_err(e)?));
             }
             let source = str_param(params, "source")?.trim();
             let is_hash = source.len() == 40 && source.bytes().all(|b| b.is_ascii_hexdigit());
@@ -336,12 +525,13 @@ pub fn call_as(ctrl: &Controller, method: &str, params: &Value, access: Access) 
             } else {
                 s.add_torrent_file(Path::new(source), save).map_err(|err| format!("{source}: {err}"))?
             };
+            labelled(&hash)?;
             match params.get("paused").and_then(Value::as_bool) {
                 Some(true) => s.pause(&hash).map_err(e)?,
                 Some(false) => s.resume(&hash).map_err(e)?,
                 None => {}
             }
-            Ok(torrent_json(&s.status(&hash).map_err(e)?))
+            Ok(torrent_json(ctrl, &s.status(&hash).map_err(e)?))
         }
         "torrents.files" => {
             let hash = find_hash(&s.torrents(), str_param(params, "hash")?)?;
@@ -378,6 +568,27 @@ pub fn call_as(ctrl: &Controller, method: &str, params: &Value, access: Access) 
                 if method == "torrents.pause" { s.pause(h) } else { s.resume(h) }.map_err(e)?;
             }
             Ok(json!({ "affected": hashes.len() }))
+        }
+        "torrents.set_category" => {
+            let hashes = targets(ctrl, params)?;
+            let category = params.get("category").and_then(Value::as_str).unwrap_or("");
+            for h in &hashes {
+                ctrl.set_category(h, category)?;
+            }
+            Ok(json!({ "affected": hashes.len() }))
+        }
+        "categories.list" => Ok(Value::Array(
+            ctrl.categories().iter().map(|(name, path)| json!({ "name": name, "save_path": path })).collect(),
+        )),
+        "categories.create" => {
+            let name = str_param(params, "name")?;
+            ctrl.create_category(name, params.get("save_path").and_then(Value::as_str).unwrap_or(""))?;
+            Ok(json!({ "name": name.trim() }))
+        }
+        "categories.remove" => {
+            let name = str_param(params, "name")?;
+            ctrl.remove_category(name);
+            Ok(json!({ "removed": name }))
         }
         "torrents.add_peer" => {
             let hash = find_hash(&s.torrents(), str_param(params, "hash")?)?;

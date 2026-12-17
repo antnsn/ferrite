@@ -142,6 +142,8 @@ struct Inner {
     /// In queue order.
     torrents: Mutex<Vec<Entry>>,
     stop: tokio::sync::watch::Sender<bool>,
+    /// Where the DHT listens; usually, but not always, the TCP port.
+    udp_port: Option<u16>,
 }
 
 #[derive(Clone)]
@@ -191,7 +193,7 @@ impl Session {
         });
         let (stop, stopped) = tokio::sync::watch::channel(false);
         let session = Session {
-            inner: Arc::new(Inner { cfg, ctx, rt: rt.clone(), torrents: Mutex::new(Vec::new()), stop }),
+            inner: Arc::new(Inner { cfg, ctx, rt: rt.clone(), torrents: Mutex::new(Vec::new()), stop, udp_port }),
         };
         rt.spawn(accept_loop(session.inner.clone(), listener));
         rt.spawn(crate::upnp::run(session.inner.ctx.clone(), udp_port, stopped.clone()));
@@ -239,6 +241,12 @@ impl Session {
     /// The port peers can reach us on.
     pub fn listen_port(&self) -> u16 {
         self.inner.ctx.port
+    }
+
+    /// The UDP port the DHT listens on; `None` if the DHT is off. It is the
+    /// listen port unless that UDP port was taken.
+    pub fn dht_port(&self) -> Option<u16> {
+        self.inner.ctx.dht.as_ref().and(self.inner.udp_port)
     }
 
     /// Nodes in the DHT routing table; `None` if the DHT is off.
@@ -552,6 +560,44 @@ impl Session {
         }
         // Ends the queue manager and removes the port mapping.
         self.inner.stop.send_replace(true);
+    }
+
+    /// Where resume data lives, if persistence is on.
+    pub fn state_dir(&self) -> Option<PathBuf> {
+        self.inner.ctx.state_dir.clone()
+    }
+
+    /// How long a torrent has been seeding, in total.
+    pub fn seed_time(&self, hash: &InfoHash) -> Result<Duration, Error> {
+        match self.entry(hash)? {
+            Entry::Torrent(t) => Ok(Duration::from_secs(t.seed_secs.load(Ordering::Relaxed))),
+            Entry::Magnet(_) => Ok(Duration::ZERO),
+        }
+    }
+
+    /// Seeding limits for one torrent, overriding the session's. For each:
+    /// `None` follows the session, `Some(None)` means no limit. Not
+    /// persisted, and not available until a magnet link has its metadata.
+    pub fn set_share_limits(
+        &self,
+        hash: &InfoHash,
+        ratio: Option<Option<f64>>,
+        seed_time: Option<Option<Duration>>,
+    ) -> Result<(), Error> {
+        let Entry::Torrent(t) = self.entry(hash)? else { return Err(Error::NotFound) };
+        let ratio = match ratio {
+            None => -2,
+            Some(None) => -1,
+            Some(Some(r)) => (r.max(0.0) * 1000.0) as i64,
+        };
+        let time = match seed_time {
+            None => -2,
+            Some(None) => -1,
+            Some(Some(d)) => d.as_secs() as i64,
+        };
+        t.ratio_limit.store(ratio, Ordering::Relaxed);
+        t.seed_limit.store(time, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Whether the router forwards the listening port (UPnP).

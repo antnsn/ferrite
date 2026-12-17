@@ -48,6 +48,12 @@ The web interface posts the same `{"method", "params"}` object to
 from `POST /api/login` with `{"password": "…"}`. `GET /api/session` tells
 whether the cookie is still good; `POST /api/logout` ends the session.
 
+### qBittorrent compatibility
+
+The web interface also answers the part of qBittorrent's Web API that
+Sonarr, Radarr and the other *arr apps use, under `/api/v2/`. See
+[ARR.md](ARR.md).
+
 ## Guardrails
 
 - The control port and MCP run as `Access::Agent`: `torrents.remove` with
@@ -64,14 +70,18 @@ characters.
 | Method | Parameters | Result |
 | --- | --- | --- |
 | `status` | none | version, `listen_port`, `dht_nodes`, `connections`, `port_forwarding`, total rates, `config_file` |
-| `torrents.list` | `state` (optional filter) | array of torrents, in queue order |
+| `torrents.list` | `state`, `category` (optional filters) | array of torrents, in queue order |
 | `torrents.get` | `hash` | one torrent |
 | `torrents.inspect` | `data_base64` (a `.torrent` file) | name, size, files, default save path; adds nothing |
-| `torrents.add` | `source` (magnet link, info-hash, or path to a `.torrent` on Ferrite's machine) **or** `data_base64`; optional `save_path`, `paused`, and with `data_base64` also `skip` (file indices) | the new torrent |
+| `torrents.add` | `source` (magnet link, info-hash, or path to a `.torrent` on Ferrite's machine) **or** `data_base64`; optional `save_path`, `paused`, `category`, and with `data_base64` also `skip` (file indices) | the new torrent |
 | `torrents.files` | `hash` | array of `{index, path, size_bytes, download}` |
 | `torrents.select_files` | `hash` and either `download` or `skip` (file indices) | counts |
 | `torrents.pause`, `torrents.resume` | `hash`, `hashes` (array) or `all: true` | `{affected}` |
 | `torrents.queue` | `hash`, `to`: `top`, `up`, `down`, `bottom` | `{position}` |
+| `torrents.set_category` | `hash`, `hashes` or `all: true`; `category` ("" for none, created if new) | `{affected}` |
+| `categories.list` | none | array of `{name, save_path}` |
+| `categories.create` | `name`, optional `save_path` | `{name}` |
+| `categories.remove` | `name` | `{removed}` |
 | `torrents.add_peer` | `hash`, `peer` (`ip:port`) | `{added}` |
 | `torrents.remove` | `hash`, optional `delete_files` | `{removed, deleted_files}` |
 | `settings.list` | none | every setting with key, value, type, label, help, range, `needs_restart`, `user_only` |
@@ -84,6 +94,7 @@ A torrent looks like this:
   "hash": "d8aa5845b907ea72569565ee3223f1199da279db",
   "name": "Big Buck Bunny (2008) 4K",
   "state": "downloading",
+  "category": "",
   "error": null,
   "progress": 0.2401,
   "size_bytes": 316669490,

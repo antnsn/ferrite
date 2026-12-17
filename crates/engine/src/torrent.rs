@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -380,6 +380,10 @@ pub(crate) struct Torrent {
     pub up_rate: AtomicU64,
     /// Seconds spent seeding, across restarts.
     pub seed_secs: AtomicU64,
+    /// Per-torrent seeding limits, overriding the session's: -2 follows the
+    /// session, -1 means no limit. Ratio in thousandths, time in seconds.
+    pub ratio_limit: AtomicI64,
+    pub seed_limit: AtomicI64,
 }
 
 /// What we persist per torrent besides the `.torrent` itself.
@@ -433,6 +437,8 @@ impl Torrent {
             down_rate: AtomicU64::new(0),
             up_rate: AtomicU64::new(0),
             seed_secs: AtomicU64::new(0),
+            ratio_limit: AtomicI64::new(-2),
+            seed_limit: AtomicI64::new(-2),
         };
         (t, need_check)
     }
@@ -595,8 +601,14 @@ pub(crate) async fn run(t: Arc<Torrent>, ctx: Arc<Ctx>, need_check: bool) {
                 t.seed_secs.fetch_add(1, Ordering::Relaxed);
             }
             // Share ratio or seeding time reached: stop seeding.
-            let ratio = ctx.live.ratio_limit_milli.load(Ordering::Relaxed);
-            let time = ctx.live.seed_time_limit_secs.load(Ordering::Relaxed);
+            // The torrent's own limits win over the session's; 0 means none.
+            let pick = |own: i64, session: u64| match own {
+                -2 => session,
+                n if n < 0 => 0,
+                n => (n as u64).max(1),
+            };
+            let ratio = pick(t.ratio_limit.load(Ordering::Relaxed), ctx.live.ratio_limit_milli.load(Ordering::Relaxed));
+            let time = pick(t.seed_limit.load(Ordering::Relaxed), ctx.live.seed_time_limit_secs.load(Ordering::Relaxed));
             if seeding
                 && ((ratio > 0 && up.saturating_mul(1000) / t.meta.total_length.max(1) >= ratio)
                     || (time > 0 && t.seed_secs.load(Ordering::Relaxed) >= time))

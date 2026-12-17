@@ -114,6 +114,7 @@ function showLogin() {
 const COLUMNS = [
   { key: 'queue', label: '#', cls: 'c-queue r', get: (t) => t.queue },
   { key: 'name', label: 'Name', cls: 'c-name', get: (t) => t.name.toLowerCase() },
+  { key: 'category', label: 'Category', cls: 'c-cat', get: (t) => t.category.toLowerCase() },
   { key: 'size', label: 'Size', cls: 'c-size r', get: (t) => t.size_bytes },
   { key: 'progress', label: 'Progress', cls: 'c-progress', get: (t) => t.progress },
   { key: 'status', label: 'Status', cls: 'c-status', get: (t) => statusOf(t)[1] },
@@ -251,12 +252,12 @@ function makeRow(hash) {
   const st = h('span', { class: 'st' });
   const row = {
     hash, fill, pct, st,
-    queue: cell('c-queue r dim num'), name: cell('c-name name'), size: cell('c-size r num'),
+    queue: cell('c-queue r dim num'), name: cell('c-name name'), category: cell('c-cat dim'), size: cell('c-size r num'),
     bar: h('div', { class: 'bar' }, fill, pct), down: cell('c-down r num'), up: cell('c-up r num'),
     peers: cell('c-peers r num'), eta: cell('c-eta r num'), ratio: cell('c-ratio r num dim'),
   };
   row.tr = h('tr', { onclick: (e) => select(hash, e), ondblclick: () => { select(hash); showDetails(); } },
-    row.queue, row.name, row.size, h('td', { class: 'c-progress' }, row.bar), h('td', { class: 'c-status' }, st),
+    row.queue, row.name, row.category, row.size, h('td', { class: 'c-progress' }, row.bar), h('td', { class: 'c-status' }, st),
     row.down, row.up, row.peers, row.eta, row.ratio);
   return row;
 }
@@ -267,6 +268,7 @@ function updateRow(row, t) {
   set(row.queue, String(t.queue));
   set(row.name, t.name);
   row.name.title = t.name;
+  set(row.category, t.category);
   set(row.size, t.size_bytes ? bytes(t.size_bytes) : '');
   row.fill.style.width = (t.progress * 100).toFixed(1) + '%';
   set(row.pct, (Math.floor(t.progress * 1000) / 10).toFixed(1) + '%');
@@ -338,6 +340,14 @@ function fileList(files, checked) {
   return { el, skipped: () => files.filter((_, i) => !boxes[i].checked).map((f) => f.index) };
 }
 
+// A text field that suggests the existing categories.
+function categoryField(value) {
+  const list = h('datalist', { id: 'categories' });
+  rpc('categories.list').then((all) => list.replaceChildren(...all.map((c) => h('option', { value: c.name })))).catch(() => {});
+  const input = h('input', { class: 'field', type: 'text', list: 'categories', value: value || '', placeholder: 'None', autocomplete: 'off' });
+  return { input, el: h('label', { class: 'col' }, h('span', {}, 'Category'), input, list) };
+}
+
 function readBase64(file) {
   return new Promise((resolve, reject) => {
     const r = new FileReader();
@@ -356,6 +366,7 @@ async function showAdd(dropped) {
   const preview = h('div', { class: 'col' });
   const save = h('input', { class: 'field', type: 'text', placeholder: 'Default save path' });
   const paused = h('input', { type: 'checkbox' });
+  const category = categoryField('');
   rpc('settings.list').then((list) => {
     const get = (key) => (list.find((s) => s.key === key) || {}).value;
     save.placeholder = get('downloads.save_path') || save.placeholder;
@@ -387,11 +398,12 @@ async function showAdd(dropped) {
     h('label', { class: 'col' }, h('span', {}, 'Magnet links'), magnets),
     drop, input, preview,
     h('label', { class: 'col' }, h('span', {}, 'Save to (a folder on the machine Ferrite runs on)'), save),
+    category.el,
     h('label', { class: 'row' }, paused, 'Add paused'),
   ], (close) => [
     h('button', { class: 'btn', type: 'button', onclick: close }, 'Cancel'),
     h('button', { class: 'btn primary', type: 'submit', onclick: async (e) => {
-      const common = { save_path: save.value.trim(), paused: paused.checked };
+      const common = { save_path: save.value.trim(), paused: paused.checked, category: category.input.value.trim() };
       const jobs = [
         ...magnets.value.split('\n').map((l) => l.trim()).filter(Boolean).map((source) => ({ source, ...common })),
         ...picked.map((p) => ({ data_base64: p.data, skip: chooser ? chooser.skipped() : [], ...common })),
@@ -433,12 +445,17 @@ async function showDetails() {
   const files = (await act('torrents.files', { hash: t.hash })) || [];
   const chooser = files.length ? fileList(files, (f) => f.download) : null;
   const row = (k, v) => [h('dt', {}, k), h('dd', {}, v)];
+  const category = categoryField(t.category);
+  category.input.onchange = async () => {
+    if (await act('torrents.set_category', { hash: t.hash, category: category.input.value.trim() })) refresh();
+  };
   dialog(t.name, [
     h('dl', { class: 'kv' },
       row('Status', statusOf(t)[1]), row('Save path', t.save_path),
       row('Size', `${bytes(t.completed_bytes)} of ${bytes(t.size_bytes)}`),
       row('Uploaded', `${bytes(t.uploaded_bytes)} (ratio ${ratio(t) || '0.00'})`),
       row('Peers', `${t.peers} connected, ${t.seeds} seeds`), row('Info-hash', t.hash)),
+    category.el,
     chooser ? chooser.el : h('div', { class: 'dim' }, 'The file list is known once the metadata has been fetched.'),
   ], (close) => [
     h('button', { class: 'btn', type: 'button', onclick: close }, 'Close'),

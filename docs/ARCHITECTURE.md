@@ -101,6 +101,11 @@ access)`. Three transports reach it:
 | MCP on stdio, forwarding to the control port | `mcp.rs` | AI agents | `Agent` |
 | HTTP, behind a password and session cookie | `web.rs` | the browser app in `crates/api/web/` | `User` |
 
+`web.rs` also serves `qbit.rs`: the subset of qBittorrent's Web API that the
+*arr apps use, mapped onto the same `Controller` ([ARR.md](ARR.md)).
+Categories and per-torrent seeding limits live in the control layer
+(`labels.json`), not in the engine.
+
 `Access::Agent` may not delete downloaded files unless the user allowed it,
 and no remote caller may change settings marked `user_only` (the program to
 run on completion, the web password, and similar). See [API.md](API.md).

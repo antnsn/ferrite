@@ -127,7 +127,7 @@ async fn magnet_via_dht() {
     cfg.dht = true;
     cfg.dht_bootstrap = Vec::new();
     let router = Session::new(cfg, rt.clone()).unwrap();
-    let bootstrap = vec![format!("127.0.0.1:{}", router.listen_port())];
+    let bootstrap = vec![format!("127.0.0.1:{}", router.dht_port().unwrap())];
 
     let mut cfg = config(seed_dir.path(), None);
     cfg.dht = true;

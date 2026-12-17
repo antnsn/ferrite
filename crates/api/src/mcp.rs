@@ -79,7 +79,8 @@ const TOOLS: [Tool; 12] = [
                 "properties": {
                     "source": { "type": "string", "description": "Magnet URI, info-hash, or local .torrent path." },
                     "save_path": { "type": "string", "description": "Folder to download into; defaults to the configured save path." },
-                    "paused": { "type": "boolean" }
+                    "paused": { "type": "boolean" },
+                    "category": { "type": "string", "description": "Optional category to file the torrent under; created if new." }
                 },
                 "required": ["source"]
             })

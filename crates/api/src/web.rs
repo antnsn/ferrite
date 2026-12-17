@@ -28,6 +28,7 @@ const MAX_BODY: usize = 32 << 20;
 const SESSION_TTL: Duration = Duration::from_secs(14 * 24 * 3600);
 const MAX_SESSIONS: usize = 64;
 const COOKIE: &str = "ferrite_session";
+const QBIT_COOKIE: &str = "SID";
 
 struct Web {
     ctrl: Arc<Controller>,
@@ -78,15 +79,17 @@ fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-struct Request {
-    method: String,
-    path: String,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
+pub(crate) struct Request {
+    pub method: String,
+    pub path: String,
+    /// Everything after the `?`, still encoded.
+    pub query: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
 }
 
 impl Request {
-    fn header(&self, name: &str) -> Option<&str> {
+    pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
     }
 
@@ -98,7 +101,7 @@ impl Request {
     }
 }
 
-struct Response {
+pub(crate) struct Response {
     status: &'static str,
     content_type: &'static str,
     body: Vec<u8>,
@@ -108,7 +111,10 @@ struct Response {
 }
 
 impl Response {
-    fn json(status: &'static str, value: Value) -> Response {
+    pub fn text(status: &'static str, body: &str) -> Response {
+        Response { status, content_type: "text/plain; charset=utf-8", body: body.as_bytes().to_vec(), cookie: None, cache: false }
+    }
+    pub fn json(status: &'static str, value: Value) -> Response {
         Response { status, content_type: "application/json", body: value.to_string().into_bytes(), cookie: None, cache: false }
     }
     fn error(status: &'static str, message: &str) -> Response {
@@ -139,10 +145,11 @@ async fn read_request(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Option<Reque
     let mut lines = head.split("\r\n");
     let mut first = lines.next()?.split(' ');
     let (method, target) = (first.next()?.to_string(), first.next()?);
-    let path = target.split('?').next()?.to_string();
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let (path, query) = (path.to_string(), query.to_string());
     let headers: Vec<(String, String)> =
         lines.filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim().to_string(), v.trim().to_string())).collect();
-    let mut req = Request { method, path, headers, body: Vec::new() };
+    let mut req = Request { method, path, query, headers, body: Vec::new() };
     if req.header("transfer-encoding").is_some() {
         return None; // chunked uploads are not needed by the app
     }
@@ -195,7 +202,8 @@ async fn connection(mut stream: TcpStream, web: Arc<Web>) {
 
 impl Web {
     fn signed_in(&self, req: &Request) -> bool {
-        let Some(token) = req.cookie(COOKIE) else { return false };
+        // The browser app's cookie, or the one qBittorrent clients expect.
+        let Some(token) = req.cookie(COOKIE).or_else(|| req.cookie(QBIT_COOKIE)) else { return false };
         let mut sessions = self.sessions.lock().unwrap();
         let now = Instant::now();
         sessions.retain(|_, expires| *expires > now);
@@ -259,28 +267,70 @@ async fn respond(web: &Arc<Web>, req: &Request) -> Response {
                 },
             )
         }
+        // qBittorrent's API, for Sonarr, Radarr and friends: see `qbit.rs`.
+        ("GET" | "POST", "/api/v2/auth/login") => {
+            let form = crate::qbit::Form::parse(req);
+            let password = form.fields.get("password").cloned().unwrap_or_default();
+            match sign_in(web, req, password).await {
+                Ok(token) => {
+                    let mut resp = Response::text("200 OK", "Ok.");
+                    resp.cookie = Some(format!("{QBIT_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict"));
+                    resp
+                }
+                Err(_) => Response::text("200 OK", "Fails."),
+            }
+        }
+        ("GET" | "POST", "/api/v2/auth/logout") => {
+            if let Some(token) = req.cookie(QBIT_COOKIE) {
+                web.sessions.lock().unwrap().retain(|k, _| !same(k, token));
+            }
+            Response::text("200 OK", "")
+        }
+        ("GET" | "POST", path) if path.starts_with("/api/v2/") => {
+            // 403 is what tells a qBittorrent client to sign in (again).
+            if !same_origin(req) || !web.signed_in(req) {
+                return Response::text("403 Forbidden", "Forbidden");
+            }
+            let ctrl = web.ctrl.clone();
+            let owned = Request { method: req.method.clone(), path: req.path.clone(), query: req.query.clone(), headers: req.headers.clone(), body: req.body.clone() };
+            tokio::task::spawn_blocking(move || crate::qbit::handle(&ctrl, &owned))
+                .await
+                .unwrap_or_else(|_| Response::text("500 Internal Server Error", ""))
+        }
         ("GET" | "POST", _) => Response::error("404 Not Found", "no such page"),
         _ => Response::error("405 Method Not Allowed", "method not allowed"),
     }
 }
 
 async fn login(web: &Arc<Web>, req: &Request) -> Response {
-    if !same_origin(req) {
-        return Response::error("403 Forbidden", "cross-site request refused");
-    }
     let given = serde_json::from_slice::<Value>(&req.body)
         .ok()
         .and_then(|v| v.get("password").and_then(Value::as_str).map(str::to_string))
         .unwrap_or_default();
+    match sign_in(web, req, given).await {
+        Ok(token) => {
+            let mut resp = Response::json("200 OK", json!({ "ok": true }));
+            resp.cookie = Some(format!("{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}", SESSION_TTL.as_secs()));
+            resp
+        }
+        Err(resp) => resp,
+    }
+}
+
+/// Check a password and open a session; returns its token.
+async fn sign_in(web: &Arc<Web>, req: &Request, given: String) -> Result<String, Response> {
+    if !same_origin(req) {
+        return Err(Response::error("403 Forbidden", "cross-site request refused"));
+    }
     let _turn = web.login.lock().await;
     let checker = web.clone();
     let ok = tokio::task::spawn_blocking(move || checker.password_ok(&given)).await.unwrap_or(false);
     if !ok {
         // Held under the lock: at most one wrong guess a second, in total.
         tokio::time::sleep(Duration::from_secs(1)).await;
-        return Response::error("401 Unauthorized", "wrong password");
+        return Err(Response::error("401 Unauthorized", "wrong password"));
     }
-    let Ok(token) = random_hex(32) else { return Response::error("500 Internal Server Error", "no random source") };
+    let Ok(token) = random_hex(32) else { return Err(Response::error("500 Internal Server Error", "no random source")) };
     {
         let mut sessions = web.sessions.lock().unwrap();
         if sessions.len() >= MAX_SESSIONS {
@@ -291,9 +341,7 @@ async fn login(web: &Arc<Web>, req: &Request) -> Response {
         }
         sessions.insert(token.clone(), Instant::now() + SESSION_TTL);
     }
-    let mut resp = Response::json("200 OK", json!({ "ok": true }));
-    resp.cookie = Some(format!("{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}", SESSION_TTL.as_secs()));
-    resp
+    Ok(token)
 }
 
 #[cfg(test)]
@@ -304,10 +352,23 @@ mod tests {
 
     /// One request on a fresh connection; returns (status line, headers, body).
     async fn http(addr: SocketAddr, method: &str, path: &str, cookie: Option<&str>, body: &str) -> (String, String, String) {
+        http_typed(addr, method, path, cookie, "", body.as_bytes()).await
+    }
+
+    async fn http_typed(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        cookie: Option<&str>,
+        content_type: &str,
+        body: &[u8],
+    ) -> (String, String, String) {
         let mut s = TcpStream::connect(addr).await.unwrap();
         let cookie = cookie.map(|c| format!("Cookie: {COOKIE}={c}\r\n")).unwrap_or_default();
-        let req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{cookie}Content-Length: {}\r\n\r\n{body}", body.len());
-        s.write_all(req.as_bytes()).await.unwrap();
+        let kind = if content_type.is_empty() { String::new() } else { format!("Content-Type: {content_type}\r\n") };
+        let head = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{cookie}{kind}Content-Length: {}\r\n\r\n", body.len());
+        s.write_all(head.as_bytes()).await.unwrap();
+        s.write_all(body).await.unwrap();
         let mut out = Vec::new();
         loop {
             let mut chunk = [0u8; 8192];
@@ -381,5 +442,104 @@ mod tests {
 
         assert!(http(addr, "POST", "/api/logout", Some(&token), "").await.0.contains("200"));
         assert!(http(addr, "POST", "/api/rpc", Some(&token), rpc).await.0.contains("401"));
+    }
+
+    /// The calls Sonarr and Radarr make to a qBittorrent download client,
+    /// in the order they make them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn serves_arr_apps_as_qbittorrent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.downloads.save_path = dir.path().join("downloads");
+        config.connection.listen_port = 0;
+        config.connection.upnp = false;
+        config.bittorrent.dht = false;
+        config.set("web.password", "arr").unwrap();
+        let rt = Handle::current();
+        let session = Session::new(config.session_config(dir.path()), rt.clone()).unwrap();
+        let ctrl = Arc::new(Controller::new(session, config, dir.path().join("config.toml")));
+        let (addr, _) = start(ctrl.clone(), &rt, "127.0.0.1".parse().unwrap(), 0).unwrap();
+        let json = |body: String| serde_json::from_str::<Value>(&body).unwrap();
+
+        // The probe: 403 means "this is qBittorrent, and you must sign in".
+        assert!(http(addr, "GET", "/api/v2/app/webapiVersion", None, "").await.0.contains("403"));
+        assert_eq!(http(addr, "POST", "/api/v2/auth/login", None, "username=admin&password=wrong").await.2, "Fails.");
+        let (_, headers, body) = http(addr, "POST", "/api/v2/auth/login", None, "username=admin&password=arr").await;
+        assert_eq!(body, "Ok.");
+        let sid = headers.lines().find_map(|l| l.strip_prefix("Set-Cookie: SID=")).unwrap().split(';').next().unwrap().to_string();
+        let sid = Some(sid.as_str());
+        let get = |path: &'static str| http(addr, "GET", path, sid, "");
+        let post = |path: &'static str, body: &'static str| http(addr, "POST", path, sid, body);
+
+        assert_eq!(get("/api/v2/app/webapiVersion").await.2, crate::qbit::WEBAPI_VERSION);
+        let prefs = json(get("/api/v2/app/preferences").await.2);
+        assert_eq!((&prefs["dht"], &prefs["queueing_enabled"], &prefs["max_ratio_act"]), (&json!(false), &json!(true), &json!(0)));
+
+        // The category is created if it is missing.
+        assert_eq!(get("/api/v2/torrents/categories").await.2, "{}");
+        post("/api/v2/torrents/createCategory", "category=tv-sonarr").await;
+        assert_eq!(json(get("/api/v2/torrents/categories").await.2)["tv-sonarr"]["savePath"], "");
+
+        // A magnet link, with the seeding goals of its indexer.
+        let magnet = "urls=magnet%3A%3Fxt%3Durn%3Abtih%3Ac12fe1c06bba254a9dc9f519b335aa7c1367a88a%26dn%3DSome.Show.S01E01&category=tv-sonarr&paused=true&ratioLimit=1.5&seedingTimeLimit=60";
+        assert_eq!(post("/api/v2/torrents/add", magnet).await.2, "Ok.");
+        assert_eq!(post("/api/v2/torrents/add", magnet).await.2, "Fails.", "a duplicate is refused");
+        let hash = "c12fe1c06bba254a9dc9f519b335aa7c1367a88a";
+        assert!(http(addr, "GET", &format!("/api/v2/torrents/properties?hash={}", hash.to_uppercase()), sid, "").await.0.contains("200"));
+        assert!(get("/api/v2/torrents/properties?hash=0000000000000000000000000000000000000000").await.0.contains("404"));
+        let list = json(get("/api/v2/torrents/info?category=tv-sonarr").await.2);
+        let t = &list[0];
+        assert_eq!(list.as_array().unwrap().len(), 1);
+        assert_eq!((&t["hash"], &t["name"], &t["state"], &t["category"]), (&json!(hash), &json!("Some.Show.S01E01"), &json!("pausedDL"), &json!("tv-sonarr")));
+        assert_eq!((&t["ratio_limit"], &t["seeding_time_limit"], &t["eta"]), (&json!(1.5), &json!(60.0), &json!(8_640_000)));
+        assert_eq!(json(get("/api/v2/torrents/info?category=radarr").await.2), json!([]));
+
+        // A .torrent file uploaded as multipart, whose data is already complete.
+        let data_dir = dir.path().join("downloads").join("movies");
+        std::fs::create_dir_all(data_dir.join("Some.Movie.2024")).unwrap();
+        std::fs::write(data_dir.join("Some.Movie.2024").join("movie.mkv"), vec![7u8; 70_000]).unwrap();
+        std::fs::write(data_dir.join("Some.Movie.2024").join("movie.nfo"), b"info").unwrap();
+        let torrent = ferrite_engine::create_torrent(&data_dir.join("Some.Movie.2024"), 32768, &[]).unwrap();
+        let mut body = Vec::new();
+        let field = |name: &str, value: &str| format!("--XyZ\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n");
+        body.extend_from_slice(field("category", "radarr").as_bytes());
+        body.extend_from_slice(field("savepath", &data_dir.to_string_lossy()).as_bytes());
+        body.extend_from_slice(b"--XyZ\r\nContent-Disposition: form-data; name=\"torrents\"; filename=\"movie.torrent\"\r\nContent-Type: application/x-bittorrent\r\n\r\n");
+        body.extend_from_slice(&torrent);
+        body.extend_from_slice(b"\r\n--XyZ--\r\n");
+        assert_eq!(http_typed(addr, "POST", "/api/v2/torrents/add", sid, "multipart/form-data; boundary=XyZ", &body).await.2, "Ok.");
+
+        let movie = loop {
+            let list = json(get("/api/v2/torrents/info?category=radarr").await.2);
+            if list[0]["state"] == "stalledUP" {
+                break list[0].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert_eq!(movie["progress"], 1.0);
+        // Where an *arr app picks the finished download up from.
+        assert_eq!(movie["content_path"], json!(data_dir.join("Some.Movie.2024").to_string_lossy()));
+        assert_ne!(movie["content_path"], movie["save_path"]);
+        let movie_hash = movie["hash"].as_str().unwrap().to_string();
+        let files = json(http(addr, "GET", &format!("/api/v2/torrents/files?hash={movie_hash}"), sid, "").await.2);
+        assert_eq!(files[0]["name"], "Some.Movie.2024/movie.mkv");
+
+        // After import: recategorize, reprioritize, change limits, remove.
+        http(addr, "POST", "/api/v2/torrents/setCategory", sid, &format!("hashes={movie_hash}&category=radarr-imported")).await;
+        assert!(json(get("/api/v2/torrents/categories").await.2)["radarr-imported"].is_object());
+        http(addr, "POST", "/api/v2/torrents/topPrio", sid, &format!("hashes={movie_hash}")).await;
+        http(addr, "POST", "/api/v2/torrents/setShareLimits", sid, &format!("hashes={movie_hash}&ratioLimit=-1&seedingTimeLimit=-2")).await;
+        let all = json(get("/api/v2/torrents/info").await.2);
+        assert_eq!((&all[0]["hash"], &all[0]["category"], &all[0]["ratio_limit"]), (&json!(movie_hash), &json!("radarr-imported"), &json!(-1)));
+        assert_eq!(all[0]["seeding_time_limit"], -2);
+
+        // Categories and limits survive a restart of the control layer.
+        let again = Controller::new(ctrl.session.clone(), ctrl.config(), dir.path().join("config.toml"));
+        assert_eq!(again.category_of(&ctrl.session.torrents()[0].info_hash), "radarr-imported");
+        assert_eq!(again.share_limits(&ctrl.session.torrents()[1].info_hash).ratio, Some(Some(1.5)));
+
+        http(addr, "POST", "/api/v2/torrents/delete", sid, &format!("hashes={movie_hash}|{hash}&deleteFiles=false")).await;
+        assert_eq!(json(get("/api/v2/torrents/info").await.2), json!([]));
+        assert!(data_dir.join("Some.Movie.2024").join("movie.mkv").exists(), "data is kept unless deleteFiles is true");
     }
 }

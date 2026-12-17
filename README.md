@@ -32,6 +32,8 @@ All three share the same engine, the same `config.toml` and the same control API
 - UPnP port forwarding
 - One commented TOML config file, reloaded while Ferrite runs
 - Web interface with password sign-in
+- Works with Sonarr, Radarr, Lidarr, Readarr and Prowlarr as a download client
+  ([setup](docs/ARR.md)), with categories
 - Control port and [MCP](https://modelcontextprotocol.io) server for scripts and AI agents
 
 ## Screenshots
@@ -129,7 +131,7 @@ Wanted, in rough order: a macOS app, a Linux app, and then the protocol
 features below. [docs/SHELLS.md](docs/SHELLS.md) is the guide for the first two.
 
 Not there yet: protocol encryption, µTP, proxies, IP filtering, NAT-PMP,
-IPv6 DHT, a speed-limit schedule, categories and tags, RSS, per-torrent
+IPv6 DHT, a speed-limit schedule, tags, RSS, per-torrent
 limits, and desktop apps for macOS and Linux.
 
 ## Documentation
@@ -137,6 +139,7 @@ limits, and desktop apps for macOS and Linux.
 - [CONTRIBUTING.md](CONTRIBUTING.md): building, testing, and how to add a setting, an API method or a UI element
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): how the crates fit together
 - [docs/API.md](docs/API.md): the control API (control port, MCP, web)
+- [docs/ARR.md](docs/ARR.md): using Ferrite with Sonarr, Radarr and the other *arr apps
 - [docs/SHELLS.md](docs/SHELLS.md): writing the desktop app for another OS
 
 ## License
