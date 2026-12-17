@@ -59,6 +59,8 @@ Sonarr, Radarr and the other *arr apps use, under `/api/v2/`. See
 - The control port and MCP run as `Access::Agent`: `torrents.remove` with
   `delete_files` is refused unless `agents.allow_delete_files` is on.
 - The web interface runs as `Access::User` and may delete files.
+- An agent cannot choose `delete` for `bittorrent.limit_action`
+  unless `agents.allow_delete_files` is on.
 - No caller can change a setting marked `user_only` (see `settings.list`).
   Those are changed on the desktop Settings page or in `config.toml`.
 
@@ -70,17 +72,23 @@ characters.
 | Method | Parameters | Result |
 | --- | --- | --- |
 | `status` | none | version, `listen_port`, `dht_nodes`, `connections`, `port_forwarding`, total rates, `config_file` |
-| `torrents.list` | `state`, `category` (optional filters) | array of torrents, in queue order |
+| `torrents.list` | `state`, `category`, `tag` (optional filters) | array of torrents, in queue order |
 | `torrents.get` | `hash` | one torrent |
 | `torrents.inspect` | `data_base64` (a `.torrent` file) | name, size, files, default save path; adds nothing |
-| `torrents.add` | `source` (magnet link, info-hash, or path to a `.torrent` on Ferrite's machine) **or** `data_base64`; optional `save_path`, `paused`, `category`, and with `data_base64` also `skip` (file indices) | the new torrent |
+| `torrents.add` | `source` (magnet link, info-hash, or path to a `.torrent` on Ferrite's machine) **or** `data_base64`; optional `save_path`, `paused`, `category`, `tags`, `skip_check` (trust the data in `save_path` instead of hashing it; `.torrent` only), and with `data_base64` also `skip` (file indices) | the new torrent |
 | `torrents.files` | `hash` | array of `{index, path, size_bytes, download}` |
 | `torrents.select_files` | `hash` and either `download` or `skip` (file indices) | counts |
 | `torrents.pause`, `torrents.resume` | `hash`, `hashes` (array) or `all: true` | `{affected}` |
 | `torrents.queue` | `hash`, `to`: `top`, `up`, `down`, `bottom` | `{position}` |
 | `torrents.set_category` | `hash`, `hashes` or `all: true`; `category` ("" for none, created if new) | `{affected}` |
-| `categories.list` | none | array of `{name, save_path}` |
-| `categories.create` | `name`, optional `save_path` | `{name}` |
+| `torrents.set_tags` | `hash`, `hashes` or `all: true`; `add` and/or `remove` (lists of tags), `clear: true` to take all off first | `{affected}` |
+| `torrents.set_limits` | `hash`, `hashes` or `all: true`; any of `download_limit`, `upload_limit` (KiB/s, 0 = unlimited), `ratio_limit`, `seed_minutes` (a number, `"none"`, or `"default"`) | `{affected}` |
+| `torrents.recheck` | `hash`, `hashes` or `all: true` | `{affected}`; the data is hashed again |
+| `torrents.set_location` | `hash`, `hashes` or `all: true`; `path` | `{affected, path}`; the files are moved in the background |
+| `tags.list` | none | array of tags |
+| `tags.create`, `tags.remove` | `tags` (list) | the tags that exist afterwards |
+| `categories.list` | none | array of `{name, save_path, ratio_limit, seed_minutes}` |
+| `categories.create` | `name`; optional `save_path`, `ratio_limit`, `seed_minutes`. Also edits an existing category, keeping what is not mentioned | `{name}` |
 | `categories.remove` | `name` | `{removed}` |
 | `torrents.add_peer` | `hash`, `peer` (`ip:port`) | `{added}` |
 | `torrents.remove` | `hash`, optional `delete_files` | `{removed, deleted_files}` |
@@ -95,6 +103,13 @@ A torrent looks like this:
   "name": "Big Buck Bunny (2008) 4K",
   "state": "downloading",
   "category": "",
+  "tags": [],
+  "ratio_limit": null,
+  "seed_minutes": null,
+  "download_limit": 0,
+  "upload_limit": 0,
+  "share_limit_reached": false,
+  "download_path": null,
   "error": null,
   "progress": 0.2401,
   "size_bytes": 316669490,
@@ -111,8 +126,19 @@ A torrent looks like this:
 ```
 
 `state` is one of `fetching_metadata`, `checking`, `downloading`, `seeding`,
-`queued`, `paused`, `error`. Sizes and progress count only the files selected
-for download. Rates are bytes per second.
+`queued`, `paused`, `moving`, `error`. Sizes and progress count only the
+files selected for download. Rates are bytes per second.
+
+Seeding limits (`ratio_limit`, `seed_minutes`) are `null` when the torrent
+follows its category and the settings, `-1` when it seeds without that
+limit. A torrent's own limit wins over its category's, which wins over the
+settings. `download_limit` and `upload_limit` are the torrent's own speed
+limits in KiB/s. What happens at a seeding limit is the setting
+`bittorrent.limit_action`: `pause`, `remove`, or `delete` (which also deletes the files).
+
+With `downloads.incomplete_path_enabled` on, a new torrent downloads in
+`downloads.incomplete_path` and is moved when complete. Until then
+`save_path` is where it will end up and `download_path` where it is now.
 
 ## Adding a method
 

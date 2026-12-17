@@ -348,3 +348,115 @@ async fn queue_limits_active_downloads() {
     wait_for(&session, &h[2], Seeding).await;
     assert_eq!(states(&session), [Queued, Downloading, Seeding], "queued is not persisted as paused");
 }
+
+async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..600 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("timed out waiting until {what}");
+}
+
+/// Moving a torrent's files, checking them again, and trusting data
+/// without a check.
+#[tokio::test(flavor = "multi_thread")]
+async fn move_recheck_and_skip_check() {
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let taken = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    let root = first.path().join("album");
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    let a = random_bytes(200_000);
+    let b = random_bytes(70_001);
+    std::fs::write(root.join("a.bin"), &a).unwrap();
+    std::fs::write(root.join("sub").join("b.bin"), &b).unwrap();
+    let torrent = create_torrent(&root, 32768, &[]).unwrap();
+
+    let rt = tokio::runtime::Handle::current();
+    let session = Session::new(config(first.path(), Some(state_dir.path())), rt.clone()).unwrap();
+    let hash = session.add_torrent_bytes(&torrent, None).unwrap();
+    wait_for(&session, &hash, TorrentState::Seeding).await;
+    session.set_rate_limits(&hash, 1000, 2000).unwrap();
+
+    // Move: the files follow, the old folder is tidied away, limits survive.
+    session.set_location(&hash, second.path().to_path_buf()).unwrap();
+    assert_eq!(session.status(&hash).unwrap().state, TorrentState::Moving);
+    wait_until("the move is done", || {
+        let st = session.status(&hash).unwrap();
+        st.state == TorrentState::Seeding && st.save_dir == second.path()
+    })
+    .await;
+    let moved = second.path().join("album");
+    assert_eq!(std::fs::read(moved.join("a.bin")).unwrap(), a);
+    assert_eq!(std::fs::read(moved.join("sub").join("b.bin")).unwrap(), b);
+    assert!(!root.exists(), "the old folder should be gone");
+    let st = session.status(&hash).unwrap();
+    assert_eq!((st.down_limit, st.up_limit), (1000, 2000));
+
+    // A move that would overwrite something is refused and changes nothing.
+    std::fs::create_dir_all(taken.path().join("album").join("sub")).unwrap();
+    std::fs::write(taken.path().join("album").join("sub").join("b.bin"), b"mine").unwrap();
+    session.set_location(&hash, taken.path().to_path_buf()).unwrap();
+    wait_for(&session, &hash, TorrentState::Error).await;
+    assert_eq!(session.status(&hash).unwrap().save_dir, second.path());
+    assert_eq!(std::fs::read(moved.join("a.bin")).unwrap(), a);
+    assert!(!taken.path().join("album").join("a.bin").exists());
+    assert_eq!(std::fs::read(taken.path().join("album").join("sub").join("b.bin")).unwrap(), b"mine");
+    session.resume(&hash).unwrap();
+    wait_for(&session, &hash, TorrentState::Seeding).await;
+
+    // Recheck notices damage, and notices the repair.
+    std::fs::write(moved.join("sub").join("b.bin"), vec![0u8; b.len()]).unwrap();
+    session.recheck(&hash).unwrap();
+    wait_for(&session, &hash, TorrentState::Downloading).await;
+    let st = session.status(&hash).unwrap();
+    assert!(st.completed < st.total_size && st.completed >= 163_840, "{st:?}");
+    std::fs::write(moved.join("sub").join("b.bin"), &b).unwrap();
+    session.recheck(&hash).unwrap();
+    wait_for(&session, &hash, TorrentState::Seeding).await;
+
+    // The new location is what a restart comes back to.
+    session.shutdown();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let restored = Session::new(config(first.path(), Some(state_dir.path())), rt.clone()).unwrap();
+    wait_for(&restored, &hash, TorrentState::Seeding).await;
+    assert_eq!(restored.status(&hash).unwrap().save_dir, second.path());
+    restored.shutdown();
+
+    // Skipping the check trusts the folder, whatever is in it.
+    let empty = tempfile::tempdir().unwrap();
+    let trusting = Session::new(config(empty.path(), None), rt).unwrap();
+    let options = ferrite_engine::AddOptions { skip_check: true, ..Default::default() };
+    trusting.add_torrent_with(&torrent, options).unwrap();
+    let st = trusting.status(&hash).unwrap();
+    assert_eq!((st.state, st.progress), (TorrentState::Seeding, 1.0));
+}
+
+/// A torrent's own speed limit holds it back.
+#[tokio::test(flavor = "multi_thread")]
+async fn per_torrent_speed_limit() {
+    let seed_dir = tempfile::tempdir().unwrap();
+    let leech_dir = tempfile::tempdir().unwrap();
+    let data = random_bytes(600_011);
+    std::fs::write(seed_dir.path().join("slow.bin"), &data).unwrap();
+    let torrent = create_torrent(&seed_dir.path().join("slow.bin"), 32768, &[]).unwrap();
+    let rt = tokio::runtime::Handle::current();
+    let seeder = Session::new(config(seed_dir.path(), None), rt.clone()).unwrap();
+    let hash = seeder.add_torrent_bytes(&torrent, None).unwrap();
+    wait_for(&seeder, &hash, TorrentState::Seeding).await;
+
+    let leecher = Session::new(config(leech_dir.path(), None), rt).unwrap();
+    let options = ferrite_engine::AddOptions { paused: Some(true), ..Default::default() };
+    leecher.add_torrent_with(&torrent, options).unwrap();
+    leecher.set_rate_limits(&hash, 200_000, 0).unwrap();
+    let start = std::time::Instant::now();
+    leecher.resume(&hash).unwrap();
+    leecher.add_peer(&hash, ([127, 0, 0, 1], seeder.listen_port()).into()).unwrap();
+    wait_for(&leecher, &hash, TorrentState::Seeding).await;
+    // 600 kB at 200 kB/s is three seconds; unlimited it takes a fraction of one.
+    assert!(start.elapsed() > Duration::from_millis(1800), "took {:?}", start.elapsed());
+    assert_eq!(std::fs::read(leech_dir.path().join("slow.bin")).unwrap(), data);
+}

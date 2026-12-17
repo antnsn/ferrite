@@ -550,7 +550,7 @@ fn finish_dialog(hwnd: HWND, confirmed: bool) {
         let save_dir = Some(PathBuf::from(&dialog.save_dir));
         let result = match pending {
             Pending::Torrent { bytes } => session
-                .add_torrent_with(&bytes, AddOptions { save_dir, paused: Some(!dialog.start), skip: dialog.skip() })
+                .add_torrent_with(&bytes, AddOptions { save_dir, paused: Some(!dialog.start), skip: dialog.skip(), skip_check: false })
                 .map(drop),
             Pending::Magnet { uri } => session.add_magnet(&uri, save_dir).and_then(|hash| {
                 if dialog.start { session.resume(&hash) } else { session.pause(&hash) }

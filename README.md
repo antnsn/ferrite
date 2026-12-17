@@ -24,8 +24,11 @@ All three share the same engine, the same `config.toml` and the same control API
 - Torrent files and magnet links, DHT, peer exchange, HTTP and UDP trackers
 - Choose which files to download and where, when adding or later
 - Queueing (maximum active downloads / uploads / torrents), in an order you control
-- Global speed limits with an alternative set, connection limits
-- Stop seeding at a share ratio or after a time
+- Global speed limits with an alternative set, limits per torrent, connection limits
+- Categories with their own save path, and tags
+- Seeding rules: stop at a share ratio or after a time, set globally, per
+  category or per torrent; then pause the torrent or remove it
+- A separate folder for incomplete downloads; move a torrent's files; check them again
 - Run a program when a download finishes (started without a shell, so torrent
   names cannot inject commands)
 - Watch folder
@@ -33,7 +36,7 @@ All three share the same engine, the same `config.toml` and the same control API
 - One commented TOML config file, reloaded while Ferrite runs
 - Web interface with password sign-in
 - Works with Sonarr, Radarr, Lidarr, Readarr and Prowlarr as a download client
-  ([setup](docs/ARR.md)), with categories
+  ([setup](docs/ARR.md))
 - Control port and [MCP](https://modelcontextprotocol.io) server for scripts and AI agents
 
 ## Screenshots
@@ -131,8 +134,9 @@ Wanted, in rough order: a macOS app, a Linux app, and then the protocol
 features below. [docs/SHELLS.md](docs/SHELLS.md) is the guide for the first two.
 
 Not there yet: protocol encryption, µTP, proxies, IP filtering, NAT-PMP,
-IPv6 DHT, a speed-limit schedule, tags, RSS, per-torrent
-limits, and desktop apps for macOS and Linux.
+IPv6 DHT, a speed-limit schedule, RSS, and desktop apps for macOS and
+Linux. Categories, tags and per-torrent limits are in the web interface and
+the API, not yet in the desktop app.
 
 ## Documentation
 

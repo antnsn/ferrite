@@ -777,7 +777,7 @@ impl View {
         match t.state {
             TorrentState::Downloading => th.blue,
             TorrentState::Seeding => th.green,
-            TorrentState::Checking | TorrentState::Metadata => th.amber,
+            TorrentState::Checking | TorrentState::Metadata | TorrentState::Moving => th.amber,
             TorrentState::Error => th.red,
             TorrentState::Paused if t.total_size > 0 && t.completed == t.total_size => th.green,
             TorrentState::Paused => th.text_dim,
@@ -1023,6 +1023,9 @@ mod tests {
             peers: 3,
             seeds: 1,
             eta: None,
+            down_limit: 0,
+            up_limit: 0,
+            limit_reached: false,
         }
     }
 

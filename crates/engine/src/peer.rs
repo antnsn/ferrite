@@ -300,6 +300,7 @@ impl Peer {
                 self.pipeline = (self.pipeline + 1).min(MAX_PIPELINE).min(self.their_reqq);
                 self.t.downloaded.fetch_add(data.len() as u64, Ordering::Relaxed);
                 self.ctx.live.down.take(data.len() as u64).await;
+                self.t.down_limit.take(data.len() as u64).await;
                 let result = self.t.state.lock().unwrap().on_block(&self.t.meta, index, begin, &data);
                 if let BlockResult::Complete(buf) = result {
                     finish_piece(&self.t, index, buf).await;
@@ -383,6 +384,7 @@ impl Peer {
             return Ok(());
         }
         self.ctx.live.up.take(length as u64).await;
+        self.t.up_limit.take(length as u64).await;
         // One positional read per block: the OS page cache already makes this
         // cheap, and a per-peer piece cache measured ~2x slower on loopback.
         let t = self.t.clone();

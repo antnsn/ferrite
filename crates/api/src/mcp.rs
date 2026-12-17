@@ -37,7 +37,7 @@ fn target_schema() -> Value {
     })
 }
 
-const TOOLS: [Tool; 12] = [
+const TOOLS: [Tool; 17] = [
     Tool {
         name: "ferrite_status",
         method: "status",
@@ -49,12 +49,14 @@ const TOOLS: [Tool; 12] = [
     Tool {
         name: "list_torrents",
         method: "torrents.list",
-        description: "List torrents with hash, name, state, progress (0-1), sizes, rates (bytes/s), peers and ETA. Optionally filter by state.",
+        description: "List torrents with hash, name, state, progress (0-1), sizes, rates (bytes/s), peers and ETA. Optionally filter by state, category or tag.",
         schema: || {
             json!({
                 "type": "object",
                 "properties": {
-                    "state": { "type": "string", "enum": ["fetching_metadata", "checking", "downloading", "seeding", "queued", "paused", "error"] }
+                    "state": { "type": "string", "enum": ["fetching_metadata", "checking", "downloading", "seeding", "queued", "paused", "moving", "error"] },
+                    "category": { "type": "string" },
+                    "tag": { "type": "string" }
                 }
             })
         },
@@ -80,7 +82,9 @@ const TOOLS: [Tool; 12] = [
                     "source": { "type": "string", "description": "Magnet URI, info-hash, or local .torrent path." },
                     "save_path": { "type": "string", "description": "Folder to download into; defaults to the configured save path." },
                     "paused": { "type": "boolean" },
-                    "category": { "type": "string", "description": "Optional category to file the torrent under; created if new." }
+                    "category": { "type": "string", "description": "Optional category to file the torrent under; created if new." },
+                    "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional tags." },
+                    "skip_check": { "type": "boolean", "description": "For a .torrent path: trust that the data in save_path is complete instead of hashing it." }
                 },
                 "required": ["source"]
             })
@@ -129,6 +133,78 @@ const TOOLS: [Tool; 12] = [
             })
         },
         read_only: false,
+        destructive: false,
+    },
+    Tool {
+        name: "set_tags",
+        method: "torrents.set_tags",
+        description: "Add tags to torrents and/or take tags off them. Tags are free-form labels; a torrent can have several. list_torrents shows them and can filter by one.",
+        schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "hashes": { "type": "array", "items": { "type": "string" } },
+                    "add": { "type": "array", "items": { "type": "string" } },
+                    "remove": { "type": "array", "items": { "type": "string" } },
+                    "clear": { "type": "boolean", "description": "Take every tag off first." }
+                },
+                "required": ["hashes"]
+            })
+        },
+        read_only: false,
+        destructive: false,
+    },
+    Tool {
+        name: "set_limits",
+        method: "torrents.set_limits",
+        description: "Give torrents limits of their own: speed limits in KiB/s (0 = unlimited), and when to stop seeding. A seeding limit is a number, \"none\" to seed without that limit, or \"default\" to follow the torrent's category and the settings.",
+        schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "hashes": { "type": "array", "items": { "type": "string" } },
+                    "download_limit": { "type": "integer", "minimum": 0 },
+                    "upload_limit": { "type": "integer", "minimum": 0 },
+                    "ratio_limit": { "type": ["number", "string"], "description": "Uploaded divided by size, e.g. 2.0." },
+                    "seed_minutes": { "type": ["number", "string"], "description": "Total seeding time in minutes." }
+                },
+                "required": ["hashes"]
+            })
+        },
+        read_only: false,
+        destructive: false,
+    },
+    Tool {
+        name: "recheck_torrents",
+        method: "torrents.recheck",
+        description: "Hash the data of torrents again and keep only what verifies; anything damaged or missing is downloaded again.",
+        schema: || json!({ "type": "object", "properties": { "hashes": { "type": "array", "items": { "type": "string" } } }, "required": ["hashes"] }),
+        read_only: false,
+        destructive: false,
+    },
+    Tool {
+        name: "move_torrents",
+        method: "torrents.set_location",
+        description: "Move the files of torrents to another folder on the computer Ferrite runs on, and keep seeding from there. Existing files are never overwritten: if something is in the way the move is undone and the torrent shows the error.",
+        schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "hashes": { "type": "array", "items": { "type": "string" } },
+                    "path": { "type": "string", "description": "The new save path." }
+                },
+                "required": ["hashes", "path"]
+            })
+        },
+        read_only: false,
+        destructive: false,
+    },
+    Tool {
+        name: "list_categories",
+        method: "categories.list",
+        description: "The categories, each with its save path and seeding limits (null follows the settings, -1 means no limit).",
+        schema: || json!({ "type": "object", "properties": {} }),
+        read_only: true,
         destructive: false,
     },
     Tool {

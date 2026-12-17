@@ -5,7 +5,7 @@
 const $app = document.getElementById('app');
 const state = {
   torrents: [], status: null, selected: new Set(), anchor: null,
-  filter: 'all', search: '', sort: { key: 'queue', dir: 1 }, timer: null, rows: new Map(),
+  filter: 'all', category: null, tag: null, search: '', sort: { key: 'queue', dir: 1 }, timer: null, rows: new Map(),
 };
 
 // ---------- helpers ----------
@@ -18,7 +18,7 @@ function h(tag, props, ...children) {
     else if (v === true) el.setAttribute(k, '');
     else if (v !== false && v != null) el.setAttribute(k, v);
   }
-  for (const c of children.flat()) if (c != null && c !== false) el.append(c);
+  for (const c of children.flat(Infinity)) if (c != null && c !== false) el.append(c);
   return el;
 }
 
@@ -45,7 +45,7 @@ function statusOf(t) {
   if (t.state === 'downloading' && !t.download_rate) return ['stalled', 'Stalled'];
   const names = {
     fetching_metadata: 'Fetching metadata', checking: 'Checking', downloading: 'Downloading',
-    seeding: 'Seeding', queued: 'Queued', paused: 'Paused', error: t.error || 'Error',
+    seeding: 'Seeding', queued: 'Queued', paused: 'Paused', moving: 'Moving', error: t.error || 'Error',
   };
   return [t.state, names[t.state] || t.state];
 }
@@ -115,6 +115,7 @@ const COLUMNS = [
   { key: 'queue', label: '#', cls: 'c-queue r', get: (t) => t.queue },
   { key: 'name', label: 'Name', cls: 'c-name', get: (t) => t.name.toLowerCase() },
   { key: 'category', label: 'Category', cls: 'c-cat', get: (t) => t.category.toLowerCase() },
+  { key: 'tags', label: 'Tags', cls: 'c-tags', get: (t) => t.tags.join(', ').toLowerCase() },
   { key: 'size', label: 'Size', cls: 'c-size r', get: (t) => t.size_bytes },
   { key: 'progress', label: 'Progress', cls: 'c-progress', get: (t) => t.progress },
   { key: 'status', label: 'Status', cls: 'c-status', get: (t) => statusOf(t)[1] },
@@ -126,7 +127,7 @@ const COLUMNS = [
 ];
 const FILTERS = [
   ['all', 'All', () => true],
-  ['downloading', 'Downloading', (t) => ['downloading', 'fetching_metadata', 'checking'].includes(t.state)],
+  ['downloading', 'Downloading', (t) => ['downloading', 'fetching_metadata', 'checking', 'moving'].includes(t.state)],
   ['seeding', 'Seeding', (t) => t.state === 'seeding'],
   ['queued', 'Queued', (t) => t.state === 'queued'],
   ['paused', 'Paused', (t) => t.state === 'paused'],
@@ -158,6 +159,7 @@ function showMain() {
     tool('＋', 'Add', () => showAdd(), 'primary'),
     h('div', { class: 'sep' }), ui.resume, ui.pause, ui.files, ui.top, ui.bottom, ui.remove,
     h('div', { class: 'spacer' }), search,
+    tool('#', 'Labels', () => showLabels(), 'ghost'),
     tool('⚙', 'Settings', () => showSettings(), 'ghost'),
     tool('⎋', 'Sign out', async () => { await fetch('/api/logout', { method: 'POST' }); showLogin(); }, 'ghost'));
   const table = h('table', {}, h('thead', {}, ui.head), ui.body);
@@ -189,11 +191,25 @@ async function refresh() {
   }
 }
 
+// The category and tag picked in the filter bar ('' = those without one).
+function labelled(t) {
+  return (state.category == null || t.category === state.category)
+    && (state.tag == null || (state.tag === '' ? !t.tags.length : t.tags.includes(state.tag)));
+}
+
+// A drop-down over the labels in use, shown only when there are any.
+function labelFilter(what, none, values, current, pick) {
+  if (!values.length && current == null) return null;
+  const options = [h('option', { value: '*', selected: current == null }, what), h('option', { value: '', selected: current === '' }, none),
+    ...values.map((v) => h('option', { value: v, selected: v === current }, v))];
+  return h('select', { class: 'field pick', 'aria-label': what, onchange: (e) => pick(e.target.value === '*' ? null : e.target.value) }, options);
+}
+
 function visible() {
   const pass = FILTERS.find((f) => f[0] === state.filter)[2];
   const col = COLUMNS.find((c) => c.key === state.sort.key);
   return state.torrents
-    .filter((t) => pass(t) && (!state.search || t.name.toLowerCase().includes(state.search)))
+    .filter((t) => pass(t) && labelled(t) && (!state.search || t.name.toLowerCase().includes(state.search)))
     .sort((a, b) => {
       const [x, y] = [col.get(a), col.get(b)];
       return (x < y ? -1 : x > y ? 1 : a.queue - b.queue) * state.sort.dir;
@@ -201,9 +217,14 @@ function visible() {
 }
 
 function render() {
-  ui.filters.replaceChildren(...FILTERS.map(([id, label, pass]) =>
+  ui.filters.replaceChildren(...[...FILTERS.map(([id, label, pass]) =>
     h('button', { class: 'chip' + (state.filter === id ? ' on' : ''), type: 'button', onclick: () => { state.filter = id; render(); } },
-      label, h('b', {}, String(state.torrents.filter(pass).length)))));
+      label, h('b', {}, String(state.torrents.filter(pass).length)))),
+    h('span', { class: 'spacer' }),
+    labelFilter('All categories', 'No category', [...new Set(state.torrents.map((t) => t.category).filter(Boolean))].sort(), state.category,
+      (v) => { state.category = v; render(); }),
+    labelFilter('All tags', 'No tags', [...new Set(state.torrents.flatMap((t) => t.tags))].sort(), state.tag,
+      (v) => { state.tag = v; render(); })].filter(Boolean));
 
   ui.head.replaceChildren(...COLUMNS.map((c) =>
     h('th', { class: c.cls, onclick: () => {
@@ -252,12 +273,12 @@ function makeRow(hash) {
   const st = h('span', { class: 'st' });
   const row = {
     hash, fill, pct, st,
-    queue: cell('c-queue r dim num'), name: cell('c-name name'), category: cell('c-cat dim'), size: cell('c-size r num'),
+    queue: cell('c-queue r dim num'), name: cell('c-name name'), category: cell('c-cat dim'), tags: cell('c-tags dim'), size: cell('c-size r num'),
     bar: h('div', { class: 'bar' }, fill, pct), down: cell('c-down r num'), up: cell('c-up r num'),
     peers: cell('c-peers r num'), eta: cell('c-eta r num'), ratio: cell('c-ratio r num dim'),
   };
   row.tr = h('tr', { onclick: (e) => select(hash, e), ondblclick: () => { select(hash); showDetails(); } },
-    row.queue, row.name, row.category, row.size, h('td', { class: 'c-progress' }, row.bar), h('td', { class: 'c-status' }, st),
+    row.queue, row.name, row.category, row.tags, row.size, h('td', { class: 'c-progress' }, row.bar), h('td', { class: 'c-status' }, st),
     row.down, row.up, row.peers, row.eta, row.ratio);
   return row;
 }
@@ -269,6 +290,7 @@ function updateRow(row, t) {
   set(row.name, t.name);
   row.name.title = t.name;
   set(row.category, t.category);
+  set(row.tags, t.tags.join(', '));
   set(row.size, t.size_bytes ? bytes(t.size_bytes) : '');
   row.fill.style.width = (t.progress * 100).toFixed(1) + '%';
   set(row.pct, (Math.floor(t.progress * 1000) / 10).toFixed(1) + '%');
@@ -367,6 +389,7 @@ async function showAdd(dropped) {
   const save = h('input', { class: 'field', type: 'text', placeholder: 'Default save path' });
   const paused = h('input', { type: 'checkbox' });
   const category = categoryField('');
+  const tags = h('input', { class: 'field', type: 'text', placeholder: 'None', autocomplete: 'off' });
   rpc('settings.list').then((list) => {
     const get = (key) => (list.find((s) => s.key === key) || {}).value;
     save.placeholder = get('downloads.save_path') || save.placeholder;
@@ -398,12 +421,12 @@ async function showAdd(dropped) {
     h('label', { class: 'col' }, h('span', {}, 'Magnet links'), magnets),
     drop, input, preview,
     h('label', { class: 'col' }, h('span', {}, 'Save to (a folder on the machine Ferrite runs on)'), save),
-    category.el,
+    h('div', { class: 'pair' }, category.el, h('label', { class: 'col' }, h('span', {}, 'Tags (comma-separated)'), tags)),
     h('label', { class: 'row' }, paused, 'Add paused'),
   ], (close) => [
     h('button', { class: 'btn', type: 'button', onclick: close }, 'Cancel'),
     h('button', { class: 'btn primary', type: 'submit', onclick: async (e) => {
-      const common = { save_path: save.value.trim(), paused: paused.checked, category: category.input.value.trim() };
+      const common = { save_path: save.value.trim(), paused: paused.checked, category: category.input.value.trim(), tags: tags.value };
       const jobs = [
         ...magnets.value.split('\n').map((l) => l.trim()).filter(Boolean).map((source) => ({ source, ...common })),
         ...picked.map((p) => ({ data_base64: p.data, skip: chooser ? chooser.skipped() : [], ...common })),
@@ -449,20 +472,105 @@ async function showDetails() {
   category.input.onchange = async () => {
     if (await act('torrents.set_category', { hash: t.hash, category: category.input.value.trim() })) refresh();
   };
+  // One field of the torrent's own settings; saved when it changes.
+  const option = (label, value, placeholder, save) => {
+    const input = h('input', { class: 'field', type: 'text', value, placeholder, autocomplete: 'off' });
+    input.onchange = async () => { if (await save(input.value.trim())) refresh(); };
+    return h('label', { class: 'col' }, h('span', {}, label), input);
+  };
+  const share = (v) => (v == null ? '' : v < 0 ? 'none' : String(v));
+  // '' follows the category and the settings, 'none' lifts the limit.
+  const shareValue = (text) => (text === '' ? 'default' : text.toLowerCase() === 'none' ? 'none' : Number(text.replace(',', '.')));
+  const limits = (params) => act('torrents.set_limits', { hash: t.hash, ...params });
+  const location = h('input', { class: 'field', type: 'text', value: t.save_path, autocomplete: 'off', 'aria-label': 'Save path' });
+  const move = h('button', { class: 'btn', type: 'button', onclick: async () => {
+    if (await act('torrents.set_location', { hash: t.hash, path: location.value.trim() })) { toast('Moving the files', true); refresh(); }
+  } }, 'Move');
   dialog(t.name, [
     h('dl', { class: 'kv' },
-      row('Status', statusOf(t)[1]), row('Save path', t.save_path),
+      row('Status', statusOf(t)[1]),
+      t.download_path ? row('Downloading in', t.download_path) : [],
       row('Size', `${bytes(t.completed_bytes)} of ${bytes(t.size_bytes)}`),
       row('Uploaded', `${bytes(t.uploaded_bytes)} (ratio ${ratio(t) || '0.00'})`),
       row('Peers', `${t.peers} connected, ${t.seeds} seeds`), row('Info-hash', t.hash)),
-    category.el,
+    h('label', { class: 'col' }, h('span', {}, t.download_path ? 'Save path (moved here when complete)' : 'Save path'),
+      h('div', { class: 'inline' }, location, move)),
+    h('div', { class: 'pair' }, category.el,
+      option('Tags (comma-separated)', t.tags.join(', '), 'None', (v) => act('torrents.set_tags', { hash: t.hash, clear: true, add: v }))),
+    h('div', { class: 'quad' },
+      option('Download limit (KiB/s)', t.download_limit || '', 'Unlimited', (v) => limits({ download_limit: Number(v) || 0 })),
+      option('Upload limit (KiB/s)', t.upload_limit || '', 'Unlimited', (v) => limits({ upload_limit: Number(v) || 0 })),
+      option('Stop at ratio', share(t.ratio_limit), 'Default', (v) => limits({ ratio_limit: shareValue(v) })),
+      option('Stop after (minutes)', share(t.seed_minutes), 'Default', (v) => limits({ seed_minutes: shareValue(v) }))),
+    h('div', { class: 'caption' }, 'Leave a seeding limit empty to follow the category and the settings, or write none to seed without it.'),
     chooser ? chooser.el : h('div', { class: 'dim' }, 'The file list is known once the metadata has been fetched.'),
   ], (close) => [
     h('button', { class: 'btn', type: 'button', onclick: close }, 'Close'),
+    files.length ? h('button', { class: 'btn', type: 'button', onclick: async () => {
+      if (await act('torrents.recheck', { hash: t.hash })) { toast('Checking the files again', true); close(); refresh(); }
+    } }, 'Check files again') : null,
     chooser && files.length > 1 ? h('button', { class: 'btn primary', type: 'submit', onclick: async () => {
       if (await act('torrents.select_files', { hash: t.hash, skip: chooser.skipped() })) { close(); refresh(); }
     } }, 'Apply file selection') : null,
   ], true);
+}
+
+// Categories with their save paths and seeding rules, and the tags.
+async function showLabels() {
+  const [categories, tags] = [await act('categories.list'), await act('tags.list')];
+  if (!categories || !tags) return;
+  const share = (v) => (v == null ? '' : v < 0 ? 'none' : String(v));
+  const shareValue = (text) => (text === '' ? null : text.toLowerCase() === 'none' ? -1 : Number(text.replace(',', '.')));
+  const body = h('div', { class: 'col' });
+  const draw = () => {
+    const field = (c, key, placeholder, cls, label) => h('input', { class: 'field ' + cls, type: 'text', value: key === 'save_path' ? c.save_path : share(c[key]),
+      placeholder, 'aria-label': label + ' for ' + c.name, autocomplete: 'off',
+      onchange: async (e) => {
+        const value = key === 'save_path' ? e.target.value.trim() : shareValue(e.target.value.trim());
+        if (Number.isNaN(value)) return toast('Write a number, none, or leave it empty.');
+        if (await act('categories.create', { name: c.name, [key]: value })) c[key] = value;
+      } });
+    body.replaceChildren(
+      h('h3', {}, 'Categories'),
+      categories.length ? h('div', { class: 'labels' },
+        h('span', { class: 'caption' }, 'Name'), h('span', { class: 'caption' }, 'Save path'), h('span', { class: 'caption' }, 'Stop at ratio'),
+        h('span', { class: 'caption' }, 'Stop after (min)'), h('span', {}),
+        categories.map((c) => [
+          h('span', { class: 'path', title: c.name }, c.name),
+          field(c, 'save_path', 'Default save path', 'long', 'Save path'),
+          field(c, 'ratio_limit', 'Default', 'num', 'Ratio limit'),
+          field(c, 'seed_minutes', 'Default', 'num', 'Seeding time limit'),
+          h('button', { class: 'btn ghost danger', type: 'button', title: 'Remove ' + c.name, onclick: async () => {
+            if (await act('categories.remove', { name: c.name })) { categories.splice(categories.indexOf(c), 1); draw(); refresh(); }
+          } }, '✕'),
+        ])) : h('div', { class: 'dim' }, 'No categories yet.'),
+      h('div', { class: 'caption' }, 'Torrents in a category are saved to its path and follow its seeding limits, unless they have their own. Write none for no limit.'),
+      adder('New category', async (name) => {
+        if (!(await act('categories.create', { name }))) return false;
+        if (!categories.some((c) => c.name === name)) categories.push({ name, save_path: '', ratio_limit: null, seed_minutes: null });
+        categories.sort((a, b) => a.name.localeCompare(b.name));
+        return true;
+      }),
+      h('h3', {}, 'Tags'),
+      tags.length ? h('div', { class: 'tags' }, tags.map((tag) => h('span', { class: 'tag' }, tag,
+        h('button', { type: 'button', title: 'Remove ' + tag, onclick: async () => {
+          if (await act('tags.remove', { tags: [tag] })) { tags.splice(tags.indexOf(tag), 1); draw(); refresh(); }
+        } }, '✕')))) : h('div', { class: 'dim' }, 'No tags yet.'),
+      adder('New tag', async (name) => {
+        const all = await act('tags.create', { tags: [name] });
+        if (!all) return false;
+        tags.splice(0, tags.length, ...all);
+        return true;
+      }));
+  };
+  const adder = (placeholder, add) => {
+    const input = h('input', { class: 'field', type: 'text', placeholder, 'aria-label': placeholder, autocomplete: 'off' });
+    const go = async () => { const name = input.value.trim(); if (name && (await add(name))) draw(); };
+    input.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); go(); } };
+    return h('div', { class: 'inline' }, input, h('button', { class: 'btn', type: 'button', onclick: go }, 'Add'));
+  };
+  draw();
+  dialog('Categories and tags', [body], (close) => [h('button', { class: 'btn primary', type: 'button', onclick: close }, 'Done')], true);
 }
 
 const SECTION_TITLES = {

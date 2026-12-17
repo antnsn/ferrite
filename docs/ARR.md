@@ -60,19 +60,21 @@ If the paths differ, add a *Remote Path Mapping* in the *arr app instead.
 | Initial state: start / stop | yes |
 | Initial state: force start | starts normally; there is no forced start |
 | Priority: first / last in queue | yes |
-| Seed ratio and seed time from the indexer | yes, per torrent; Ferrite pauses the torrent when reached |
+| Seed ratio and seed time from the indexer | yes, per torrent; at the limit Ferrite pauses or removes the torrent (`bittorrent.limit_action`) |
 | Remove (with or without data) when done | yes |
 | Post-import category | yes |
 | Sequential download, first/last piece first | accepted, ignored |
-| Tags | accepted, ignored |
+| Tags | yes |
+| Folder for incomplete downloads | yes; a complete torrent is reported as `moving` until it is in its save path |
+| Recheck, set location, per-torrent speed limits | yes |
 | Inactive seeding time limit | accepted, ignored |
 | `.torrent` by URL (`urls=http…`) | no; the *arr apps upload the file themselves, so they do not need it |
 
 Ferrite identifies itself as qBittorrent 4.6 (Web API 2.9.3).
 
 Other tools that speak to qBittorrent (qui, cross-seed, autobrr, qbit_manage)
-use much more of its API (`sync/maindata`, tags, rename, recheck) and are
-not expected to work yet.
+use more of its API (`sync/maindata`, renaming files) and are not expected
+to work yet.
 
 ## How it is built
 
@@ -82,6 +84,16 @@ sequence Sonarr's qBittorrent client makes (probe, sign-in, preferences,
 category check, add, poll, recategorize, remove). To support another
 endpoint, add an arm in `qbit::handle` and a step in that test.
 
-Categories and per-torrent seeding limits are stored in `labels.json` in the
+Categories, tags and per-torrent limits are stored in `labels.json` in the
 state directory. They are also available in Ferrite's own API
-(`categories.*`, `torrents.set_category`) and web interface.
+(`categories.*`, `tags.*`, `torrents.set_category`, `torrents.set_tags`,
+`torrents.set_limits`) and web interface.
+
+## Categories, tags and seeding rules
+
+A category has a save path and, optionally, seeding limits of its own: set
+them under **Labels** in the web interface, or with `categories.create`. A
+torrent follows its own limits first, then its category's, then the
+settings. That makes rules such as "seed `tv-sonarr` to ratio 2 or for a
+week, then remove it" a matter of two fields on the category and
+`bittorrent.limit_action = "remove"`.

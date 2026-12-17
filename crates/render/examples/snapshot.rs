@@ -39,6 +39,9 @@ fn sample() -> Vec<TorrentStatus> {
             peers,
             seeds,
             eta: (down > 0).then(|| Duration::from_secs(((size as f64 * (1.0 - progress as f64)) / down as f64) as u64)),
+            down_limit: 0,
+            up_limit: 0,
+            limit_reached: false,
         })
         .collect()
 }

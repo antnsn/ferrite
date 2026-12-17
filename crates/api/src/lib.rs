@@ -12,7 +12,7 @@ pub mod server;
 mod qbit;
 pub mod web;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 const LABELS_FILE: &str = "labels.json";
@@ -38,69 +38,167 @@ pub struct Controller {
     labels: Mutex<Labels>,
 }
 
-/// Seeding limits one torrent was given by a client such as Sonarr.
-/// For each: `None` follows the settings, `Some(None)` means no limit.
+/// Seeding limits for a torrent or a category.
+/// For each: `None` follows the next level up (torrent, then category, then
+/// the settings), `Some(None)` means no limit.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ShareLimits {
     pub ratio: Option<Option<f64>>,
     pub seed_minutes: Option<Option<u64>>,
 }
 
-/// Categories and what else the control layer remembers per torrent. Kept
-/// outside the engine, in `labels.json`, keyed by info-hash, so it follows a
-/// magnet link through to the finished torrent.
+impl ShareLimits {
+    /// These limits, falling back to `outer` where they say nothing.
+    fn or(self, outer: ShareLimits) -> ShareLimits {
+        ShareLimits { ratio: self.ratio.or(outer.ratio), seed_minutes: self.seed_minutes.or(outer.seed_minutes) }
+    }
+
+    /// One limit from JSON: a number (also as text), "none" or a negative
+    /// number for no limit, null or "default" to follow the next level up.
+    fn limit(v: &Value, name: &str) -> Result<Option<Option<f64>>, String> {
+        let number = match v {
+            Value::Null => return Ok(None),
+            Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "" | "default" => return Ok(None),
+                "none" => return Ok(Some(None)),
+                text => text.replace(',', ".").parse::<f64>().ok(),
+            },
+            v => v.as_f64(),
+        };
+        match number.filter(|n| n.is_finite()) {
+            Some(n) if n < 0.0 => Ok(Some(None)),
+            Some(n) => Ok(Some(Some(n))),
+            None => Err(format!("'{name}' must be a number, \"none\" or \"default\"")),
+        }
+    }
+
+    /// As stored in `labels.json`; anything unreadable follows the next level up.
+    fn from_json(ratio: &Value, minutes: &Value) -> ShareLimits {
+        let limit = |v: &Value| ShareLimits::limit(v, "").unwrap_or(None);
+        ShareLimits { ratio: limit(ratio), seed_minutes: limit(minutes).map(|m| m.map(|m| m as u64)) }
+    }
+
+    fn ratio_json(&self) -> Value {
+        match self.ratio {
+            None => Value::Null,
+            Some(None) => json!(-1),
+            Some(Some(n)) => json!(n),
+        }
+    }
+
+    fn minutes_json(&self) -> Value {
+        match self.seed_minutes {
+            None => Value::Null,
+            Some(None) => json!(-1),
+            Some(Some(n)) => json!(n),
+        }
+    }
+}
+
+/// A category: where its torrents are saved and how long they seed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Category {
+    /// "" is the default save path.
+    pub save_path: String,
+    pub limits: ShareLimits,
+}
+
+/// Categories, tags and what else the control layer remembers per torrent.
+/// Kept outside the engine, in `labels.json`, keyed by info-hash, so it
+/// follows a magnet link through to the finished torrent.
 #[derive(Default)]
 struct Labels {
-    /// Category name -> save path ("" = the default save path).
-    categories: BTreeMap<String, String>,
+    categories: BTreeMap<String, Category>,
+    /// Every known tag, in use or not.
+    tags: BTreeSet<String>,
     torrents: BTreeMap<String, Label>,
 }
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, PartialEq)]
 struct Label {
     category: String,
+    tags: BTreeSet<String>,
     limits: ShareLimits,
+    /// The torrent's own speed limits in KiB/s; 0 is none.
+    down_kib: u64,
+    up_kib: u64,
+    /// Where the files go once the download is complete ("" = they stay).
+    move_to: String,
 }
 
 impl Labels {
     fn load(path: &Path) -> Labels {
         let mut labels = Labels::default();
         let Some(v) = std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { return labels };
-        for (name, save) in v["categories"].as_object().into_iter().flatten() {
-            labels.categories.insert(name.clone(), save.as_str().unwrap_or("").to_string());
+        for (name, c) in v["categories"].as_object().into_iter().flatten() {
+            // Older files hold just the save path.
+            let category = match c {
+                Value::String(path) => Category { save_path: path.clone(), limits: ShareLimits::default() },
+                c => Category {
+                    save_path: c["save_path"].as_str().unwrap_or("").to_string(),
+                    limits: ShareLimits::from_json(&c["ratio_limit"], &c["seed_minutes"]),
+                },
+            };
+            labels.categories.insert(name.clone(), category);
         }
-        let limit = |v: &Value| match v {
-            Value::Null => None,
-            v => Some(v.as_f64().filter(|n| *n >= 0.0)),
+        let tags = |v: &Value| -> BTreeSet<String> {
+            v.as_array().into_iter().flatten().filter_map(|t| t.as_str().map(str::to_string)).collect()
         };
+        labels.tags = tags(&v["tags"]);
         for (hash, t) in v["torrents"].as_object().into_iter().flatten() {
-            let limits = ShareLimits { ratio: limit(&t["ratio_limit"]), seed_minutes: limit(&t["seed_minutes"]).map(|m| m.map(|m| m as u64)) };
-            labels.torrents.insert(hash.clone(), Label { category: t["category"].as_str().unwrap_or("").to_string(), limits });
+            let label = Label {
+                category: t["category"].as_str().unwrap_or("").to_string(),
+                tags: tags(&t["tags"]),
+                limits: ShareLimits::from_json(&t["ratio_limit"], &t["seed_minutes"]),
+                down_kib: t["download_limit"].as_u64().unwrap_or(0),
+                up_kib: t["upload_limit"].as_u64().unwrap_or(0),
+                move_to: t["move_to"].as_str().unwrap_or("").to_string(),
+            };
+            labels.tags.extend(label.tags.iter().cloned());
+            labels.torrents.insert(hash.clone(), label);
         }
         labels
     }
 
     fn save(&self, path: &Path) {
-        // -1 stands for "no limit", null for "follow the settings".
-        let limit = |l: Option<Option<f64>>| match l {
-            None => Value::Null,
-            Some(None) => json!(-1),
-            Some(Some(n)) => json!(n),
-        };
+        let categories: serde_json::Map<String, Value> = self
+            .categories
+            .iter()
+            .map(|(name, c)| {
+                (name.clone(), json!({ "save_path": c.save_path, "ratio_limit": c.limits.ratio_json(), "seed_minutes": c.limits.minutes_json() }))
+            })
+            .collect();
         let torrents: serde_json::Map<String, Value> = self
             .torrents
             .iter()
             .map(|(h, l)| {
-                let minutes = l.limits.seed_minutes.map(|m| m.map(|m| m as f64));
-                (h.clone(), json!({ "category": l.category, "ratio_limit": limit(l.limits.ratio), "seed_minutes": limit(minutes) }))
+                (
+                    h.clone(),
+                    json!({
+                        "category": l.category,
+                        "tags": l.tags,
+                        "ratio_limit": l.limits.ratio_json(),
+                        "seed_minutes": l.limits.minutes_json(),
+                        "download_limit": l.down_kib,
+                        "upload_limit": l.up_kib,
+                        "move_to": l.move_to,
+                    }),
+                )
             })
             .collect();
-        let body = json!({ "categories": self.categories, "torrents": torrents });
+        let body = json!({ "categories": categories, "tags": self.tags, "torrents": torrents });
         let tmp = path.with_extension("json.tmp");
         if std::fs::write(&tmp, serde_json::to_vec_pretty(&body).unwrap_or_default()).is_ok() {
             let _ = std::fs::rename(&tmp, path);
         }
     }
+}
+
+/// A tag as people type it: trimmed, and free of the comma that separates
+/// tags in lists.
+fn clean_tag(tag: &str) -> Option<String> {
+    let tag = tag.trim();
+    (!tag.is_empty() && tag.len() <= 100 && !tag.contains([',', '\n'])).then(|| tag.to_string())
 }
 
 fn stamp_of(path: &Path) -> Option<SystemTime> {
@@ -120,7 +218,7 @@ impl Controller {
             ticks: AtomicU64::new(0),
             labels: Mutex::new(labels),
         };
-        ctrl.apply_share_limits();
+        ctrl.apply_limits();
         ctrl
     }
 
@@ -160,7 +258,9 @@ impl Controller {
         if ticks % 4 == 0 {
             self.scan_watch_folder();
             // Limits given to a magnet link can only be applied once it is a torrent.
-            self.apply_share_limits();
+            self.apply_limits();
+            self.finish_moves();
+            self.act_on_reached_limits();
         }
         if ticks % 120 == 60 {
             self.prune_labels();
@@ -174,19 +274,48 @@ impl Controller {
         }
     }
 
-    /// Categories and their save paths ("" = the default save path).
-    pub fn categories(&self) -> BTreeMap<String, String> {
+    /// Change what is remembered about one torrent.
+    fn edit_label(&self, hash: &InfoHash, edit: impl FnOnce(&mut Label)) {
+        let mut labels = self.labels.lock().unwrap();
+        let label = labels.torrents.entry(hex(hash)).or_default();
+        let before = label.clone();
+        edit(label);
+        if *label != before {
+            let tags: Vec<String> = label.tags.iter().cloned().collect();
+            labels.tags.extend(tags);
+            self.save_labels(&labels);
+        }
+    }
+
+    fn label(&self, hash: &InfoHash) -> Label {
+        self.labels.lock().unwrap().torrents.get(&hex(hash)).cloned().unwrap_or_default()
+    }
+
+    /// Categories with their save paths and seeding rules.
+    pub fn categories(&self) -> BTreeMap<String, Category> {
         self.labels.lock().unwrap().categories.clone()
     }
 
+    /// Create a category, or change the save path of an existing one.
     pub fn create_category(&self, name: &str, save_path: &str) -> Result<(), String> {
         let name = name.trim();
         if name.is_empty() || name.len() > 100 || name.contains(['\\', '\n']) || name.starts_with('/') || name.ends_with('/') {
             return Err("invalid category name".into());
         }
         let mut labels = self.labels.lock().unwrap();
-        labels.categories.insert(name.to_string(), save_path.trim().to_string());
+        labels.categories.entry(name.to_string()).or_default().save_path = save_path.trim().to_string();
         self.save_labels(&labels);
+        Ok(())
+    }
+
+    /// Seeding rules for every torrent in a category that has none of its own.
+    pub fn set_category_limits(&self, name: &str, limits: ShareLimits) -> Result<(), String> {
+        {
+            let mut labels = self.labels.lock().unwrap();
+            labels.categories.get_mut(name.trim()).ok_or_else(|| format!("no category named {name}"))?.limits = limits;
+            self.save_labels(&labels);
+        }
+        self.apply_limits();
         Ok(())
     }
 
@@ -201,7 +330,7 @@ impl Controller {
     }
 
     pub fn category_of(&self, hash: &InfoHash) -> String {
-        self.labels.lock().unwrap().torrents.get(&hex(hash)).map(|l| l.category.clone()).unwrap_or_default()
+        self.label(hash).category
     }
 
     /// Put a torrent in a category ("" for none), creating the category if needed.
@@ -210,44 +339,175 @@ impl Controller {
         if !category.is_empty() && !self.labels.lock().unwrap().categories.contains_key(category) {
             self.create_category(category, "")?;
         }
-        let mut labels = self.labels.lock().unwrap();
-        labels.torrents.entry(hex(hash)).or_default().category = category.to_string();
-        self.save_labels(&labels);
+        self.edit_label(hash, |l| l.category = category.to_string());
+        self.apply_limits();
         Ok(())
     }
 
     /// Where a new torrent in `category` goes when no path was given.
     pub fn category_save_path(&self, category: &str) -> Option<PathBuf> {
-        self.labels.lock().unwrap().categories.get(category).filter(|p| !p.is_empty()).map(PathBuf::from)
+        self.labels.lock().unwrap().categories.get(category).filter(|c| !c.save_path.is_empty()).map(|c| PathBuf::from(&c.save_path))
     }
 
+    /// Every known tag.
+    pub fn tags(&self) -> Vec<String> {
+        self.labels.lock().unwrap().tags.iter().cloned().collect()
+    }
+
+    pub fn create_tags(&self, tags: &[String]) {
+        let mut labels = self.labels.lock().unwrap();
+        labels.tags.extend(tags.iter().filter_map(|t| clean_tag(t)));
+        self.save_labels(&labels);
+    }
+
+    /// Forget tags, taking them off every torrent.
+    pub fn delete_tags(&self, tags: &[String]) {
+        let mut labels = self.labels.lock().unwrap();
+        for tag in tags {
+            labels.tags.remove(tag.trim());
+            for l in labels.torrents.values_mut() {
+                l.tags.remove(tag.trim());
+            }
+        }
+        self.save_labels(&labels);
+    }
+
+    pub fn tags_of(&self, hash: &InfoHash) -> Vec<String> {
+        self.label(hash).tags.into_iter().collect()
+    }
+
+    pub fn add_tags(&self, hash: &InfoHash, tags: &[String]) {
+        self.edit_label(hash, |l| l.tags.extend(tags.iter().filter_map(|t| clean_tag(t))));
+    }
+
+    /// Take tags off a torrent; an empty list takes them all off.
+    pub fn remove_tags(&self, hash: &InfoHash, tags: &[String]) {
+        self.edit_label(hash, |l| {
+            if tags.is_empty() {
+                l.tags.clear();
+            }
+            for tag in tags {
+                l.tags.remove(tag.trim());
+            }
+        });
+    }
+
+    fn remove_tags_listed(&self, hash: &InfoHash, tags: &[String]) {
+        if !tags.is_empty() {
+            self.remove_tags(hash, tags);
+        }
+    }
+
+    /// The limits a torrent was given itself (not its category's).
     pub fn share_limits(&self, hash: &InfoHash) -> ShareLimits {
-        self.labels.lock().unwrap().torrents.get(&hex(hash)).map(|l| l.limits).unwrap_or_default()
+        self.label(hash).limits
     }
 
     pub fn set_share_limits(&self, hash: &InfoHash, limits: ShareLimits) {
-        {
-            let mut labels = self.labels.lock().unwrap();
-            labels.torrents.entry(hex(hash)).or_default().limits = limits;
-            self.save_labels(&labels);
-        }
-        self.apply_share_limits();
+        self.edit_label(hash, |l| l.limits = limits);
+        self.apply_limits();
     }
 
-    /// Hand the remembered limits to the engine, which does not persist them.
-    fn apply_share_limits(&self) {
-        let wanted: Vec<(String, ShareLimits)> = {
+    /// A torrent's own speed limits in KiB/s (download, upload); 0 is none.
+    pub fn rate_limits(&self, hash: &InfoHash) -> (u64, u64) {
+        let l = self.label(hash);
+        (l.down_kib, l.up_kib)
+    }
+
+    pub fn set_rate_limits(&self, hash: &InfoHash, down_kib: Option<u64>, up_kib: Option<u64>) {
+        self.edit_label(hash, |l| {
+            l.down_kib = down_kib.unwrap_or(l.down_kib);
+            l.up_kib = up_kib.unwrap_or(l.up_kib);
+        });
+        self.apply_limits();
+    }
+
+    /// Hand the remembered limits to the engine, which does not persist
+    /// them. A torrent's own limits win over its category's.
+    fn apply_limits(&self) {
+        let torrents = self.session.torrents();
+        let labels = self.labels.lock().unwrap();
+        for t in torrents.iter().filter(|t| t.total_size > 0) {
+            let label = labels.torrents.get(&hex(&t.info_hash)).cloned().unwrap_or_default();
+            let category = labels.categories.get(&label.category).map(|c| c.limits).unwrap_or_default();
+            let limits = label.limits.or(category);
+            let time = limits.seed_minutes.map(|m| m.map(|m| std::time::Duration::from_secs(m * 60)));
+            let _ = self.session.set_share_limits(&t.info_hash, limits.ratio, time);
+            if (t.down_limit, t.up_limit) != (label.down_kib * 1024, label.up_kib * 1024) {
+                let _ = self.session.set_rate_limits(&t.info_hash, label.down_kib * 1024, label.up_kib * 1024);
+            }
+        }
+    }
+
+    /// Where a new torrent should download to, and where it should be moved
+    /// when complete (if that differs): the folder for incomplete torrents
+    /// comes first when that option is on.
+    pub fn destination(&self, save: Option<PathBuf>) -> (Option<PathBuf>, Option<PathBuf>) {
+        let cfg = self.config.lock().unwrap();
+        if !cfg.downloads.incomplete_path_enabled {
+            return (save, None);
+        }
+        let last = save.unwrap_or_else(|| cfg.downloads.save_path.clone());
+        if last == cfg.downloads.incomplete_path {
+            return (Some(last), None);
+        }
+        (Some(cfg.downloads.incomplete_path.clone()), Some(last))
+    }
+
+    /// Remember where a torrent goes once it is complete.
+    pub fn move_when_complete(&self, hash: &InfoHash, to: Option<PathBuf>) {
+        if let Some(to) = to {
+            self.edit_label(hash, |l| l.move_to = to.to_string_lossy().into_owned());
+        }
+    }
+
+    /// Where the torrent will be moved when it is complete, if anywhere.
+    pub fn pending_move(&self, hash: &InfoHash) -> Option<PathBuf> {
+        Some(self.label(hash).move_to).filter(|p| !p.is_empty()).map(PathBuf::from)
+    }
+
+    /// Move a torrent's files: now, or when it is complete if it is still
+    /// in the folder for incomplete torrents.
+    pub fn set_location(&self, hash: &InfoHash, to: PathBuf) -> Result<(), String> {
+        if self.pending_move(hash).is_some() {
+            self.edit_label(hash, |l| l.move_to = to.to_string_lossy().into_owned());
+            return Ok(());
+        }
+        self.session.set_location(hash, to).map_err(|e| e.to_string())
+    }
+
+    /// Complete torrents leave the folder for incomplete ones.
+    fn finish_moves(&self) {
+        let pending: Vec<(String, String)> = {
             let labels = self.labels.lock().unwrap();
-            labels.torrents.iter().filter(|(_, l)| l.limits != ShareLimits::default()).map(|(h, l)| (h.clone(), l.limits)).collect()
+            labels.torrents.iter().filter(|(_, l)| !l.move_to.is_empty()).map(|(h, l)| (h.clone(), l.move_to.clone())).collect()
         };
-        if wanted.is_empty() {
+        if pending.is_empty() {
             return;
         }
         for t in self.session.torrents() {
-            if let Some((_, l)) = wanted.iter().find(|(h, _)| *h == hex(&t.info_hash)) {
-                let time = l.seed_minutes.map(|m| m.map(|m| std::time::Duration::from_secs(m * 60)));
-                let _ = self.session.set_share_limits(&t.info_hash, l.ratio, time);
+            let Some((_, to)) = pending.iter().find(|(h, _)| *h == hex(&t.info_hash)) else { continue };
+            let to = PathBuf::from(to);
+            if t.save_dir == to {
+                self.edit_label(&t.info_hash, |l| l.move_to.clear());
+                continue;
             }
+            let settled = matches!(t.state, TorrentState::Seeding | TorrentState::Paused | TorrentState::Queued);
+            if settled && t.total_size > 0 && t.completed == t.total_size {
+                let _ = self.session.set_location(&t.info_hash, to);
+            }
+        }
+    }
+
+    /// What the settings ask for when a torrent has seeded enough: the
+    /// engine pauses it, and here it is removed if that is the choice.
+    fn act_on_reached_limits(&self) {
+        let action = self.config.lock().unwrap().bittorrent.limit_action.clone();
+        if action == "pause" {
+            return;
+        }
+        for t in self.session.torrents().iter().filter(|t| t.limit_reached && t.state == TorrentState::Paused) {
+            let _ = self.session.remove(&t.info_hash, action == "delete");
         }
     }
 
@@ -286,8 +546,13 @@ impl Controller {
             if !settled {
                 continue;
             }
-            let suffix = match self.session.add_torrent_file(&path, None) {
-                Ok(_) | Err(ferrite_engine::Error::Duplicate) => "added",
+            let (save, move_to) = self.destination(None);
+            let suffix = match self.session.add_torrent_file(&path, save) {
+                Ok(hash) => {
+                    self.move_when_complete(&hash, move_to);
+                    "added"
+                }
+                Err(ferrite_engine::Error::Duplicate) => "added",
                 Err(_) => "invalid",
             };
             let mut renamed = path.clone().into_os_string();
@@ -328,13 +593,28 @@ fn state_name(state: TorrentState) -> &'static str {
         TorrentState::Seeding => "seeding",
         TorrentState::Queued => "queued",
         TorrentState::Paused => "paused",
+        TorrentState::Moving => "moving",
         TorrentState::Error => "error",
     }
 }
 
 fn torrent_json(ctrl: &Controller, t: &TorrentStatus) -> Value {
+    let label = ctrl.label(&t.info_hash);
+    // While a torrent waits in the folder for incomplete ones, its save path
+    // is where it will end up.
+    let (save_path, download_path) = match label.move_to.as_str() {
+        "" => (t.save_dir.to_string_lossy().into_owned(), Value::Null),
+        last => (last.to_string(), json!(t.save_dir.to_string_lossy())),
+    };
     json!({
-        "category": ctrl.category_of(&t.info_hash),
+        "category": label.category,
+        "tags": label.tags,
+        "ratio_limit": label.limits.ratio_json(),
+        "seed_minutes": label.limits.minutes_json(),
+        "download_limit": label.down_kib,
+        "upload_limit": label.up_kib,
+        "share_limit_reached": t.limit_reached,
+        "download_path": download_path,
         "hash": hex(&t.info_hash),
         "name": t.name,
         "state": state_name(t.state),
@@ -349,7 +629,7 @@ fn torrent_json(ctrl: &Controller, t: &TorrentStatus) -> Value {
         "peers": t.peers,
         "seeds": t.seeds,
         "eta_seconds": t.eta.map(|d| d.as_secs()),
-        "save_path": t.save_dir.to_string_lossy(),
+        "save_path": save_path,
     })
 }
 
@@ -399,6 +679,15 @@ fn targets(ctrl: &Controller, params: &Value) -> Result<Vec<InfoHash>, String> {
         return Err("give 'hash', 'hashes' or 'all': true".into());
     }
     texts.into_iter().map(|h| find_hash(&all, h)).collect()
+}
+
+/// A list of strings, also accepted as one comma-separated string.
+fn text_list(params: &Value, name: &str) -> Vec<String> {
+    match params.get(name) {
+        Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty()).collect(),
+        Some(Value::String(s)) => s.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// Who is calling: decides which guardrails apply.
@@ -466,10 +755,12 @@ pub fn call_as(ctrl: &Controller, method: &str, params: &Value, access: Access) 
         "torrents.list" => {
             let wanted = params.get("state").and_then(Value::as_str);
             let category = params.get("category").and_then(Value::as_str);
+            let tag = params.get("tag").and_then(Value::as_str);
             let list: Vec<Value> = s
                 .torrents()
                 .iter()
                 .filter(|t| category.is_none_or(|c| ctrl.category_of(&t.info_hash) == c))
+                .filter(|t| tag.is_none_or(|tag| ctrl.label(&t.info_hash).tags.contains(tag)))
                 .filter(|t| wanted.is_none_or(|w| state_name(t.state) == w))
                 .map(|t| torrent_json(ctrl, t))
                 .collect();
@@ -500,7 +791,13 @@ pub fn call_as(ctrl: &Controller, method: &str, params: &Value, access: Access) 
             let category = params.get("category").and_then(Value::as_str).map(str::trim).filter(|c| !c.is_empty());
             let save = params.get("save_path").and_then(Value::as_str).filter(|p| !p.is_empty()).map(PathBuf::from)
                 .or_else(|| category.and_then(|c| ctrl.category_save_path(c)));
-            let labelled = |hash: &InfoHash| category.map_or(Ok(()), |c| ctrl.set_category(hash, c));
+            let (save, move_to) = ctrl.destination(save);
+            let tags = text_list(params, "tags");
+            let labelled = |hash: &InfoHash| {
+                ctrl.move_when_complete(hash, move_to.clone());
+                ctrl.add_tags(hash, &tags);
+                category.map_or(Ok(()), |c| ctrl.set_category(hash, c))
+            };
             if let Some(data) = params.get("data_base64").and_then(Value::as_str) {
                 let bytes = base64_decode(data).ok_or("data_base64 is not valid base64")?;
                 let count = Metainfo::from_bytes(&bytes).map_err(e)?.files.len();
@@ -513,6 +810,7 @@ pub fn call_as(ctrl: &Controller, method: &str, params: &Value, access: Access) 
                     save_dir: save,
                     paused: params.get("paused").and_then(Value::as_bool),
                     skip: (0..count).map(|i| skipped.contains(&i)).collect(),
+                    skip_check: params.get("skip_check").and_then(Value::as_bool).unwrap_or(false),
                 };
                 let hash = s.add_torrent_with(&bytes, options).map_err(e)?;
                 labelled(&hash)?;
@@ -523,7 +821,13 @@ pub fn call_as(ctrl: &Controller, method: &str, params: &Value, access: Access) 
             let hash = if source.starts_with("magnet:") || is_hash {
                 s.add_magnet(source, save).map_err(e)?
             } else {
-                s.add_torrent_file(Path::new(source), save).map_err(|err| format!("{source}: {err}"))?
+                let bytes = std::fs::read(source).map_err(|err| format!("{source}: {err}"))?;
+                let options = AddOptions {
+                    save_dir: save,
+                    skip_check: params.get("skip_check").and_then(Value::as_bool).unwrap_or(false),
+                    ..AddOptions::default()
+                };
+                s.add_torrent_with(&bytes, options).map_err(|err| format!("{source}: {err}"))?
             };
             labelled(&hash)?;
             match params.get("paused").and_then(Value::as_bool) {
@@ -577,12 +881,103 @@ pub fn call_as(ctrl: &Controller, method: &str, params: &Value, access: Access) 
             }
             Ok(json!({ "affected": hashes.len() }))
         }
+        "torrents.set_tags" => {
+            let hashes = targets(ctrl, params)?;
+            let (add, remove) = (text_list(params, "add"), text_list(params, "remove"));
+            let clear = params.get("clear").and_then(Value::as_bool).unwrap_or(false);
+            if add.is_empty() && remove.is_empty() && !clear {
+                return Err("give 'add' and/or 'remove': lists of tags, or 'clear': true".into());
+            }
+            for h in &hashes {
+                if clear {
+                    ctrl.remove_tags(h, &[]);
+                }
+                ctrl.remove_tags_listed(h, &remove);
+                ctrl.add_tags(h, &add);
+            }
+            Ok(json!({ "affected": hashes.len() }))
+        }
+        "torrents.set_limits" => {
+            let hashes = targets(ctrl, params)?;
+            // A number, "none" for no limit, or "default" to follow the category and settings.
+            let share = |name: &str| params.get(name).map(|v| ShareLimits::limit(v, name)).transpose();
+            let (ratio, minutes) = (share("ratio_limit")?, share("seed_minutes")?);
+            let rate = |name: &str| {
+                params
+                    .get(name)
+                    .map(|v| {
+                        v.as_u64()
+                            .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+                            .ok_or(format!("'{name}' must be a whole number of KiB/s (0 = unlimited)"))
+                    })
+                    .transpose()
+            };
+            let (down, up) = (rate("download_limit")?, rate("upload_limit")?);
+            if ratio.is_none() && minutes.is_none() && down.is_none() && up.is_none() {
+                return Err("give at least one of ratio_limit, seed_minutes, download_limit, upload_limit".into());
+            }
+            for h in &hashes {
+                let mut limits = ctrl.share_limits(h);
+                if let Some(r) = ratio {
+                    limits.ratio = r;
+                }
+                if let Some(m) = minutes {
+                    limits.seed_minutes = m.map(|m| m.map(|m| m as u64));
+                }
+                ctrl.set_share_limits(h, limits);
+                ctrl.set_rate_limits(h, down, up);
+            }
+            Ok(json!({ "affected": hashes.len() }))
+        }
+        "torrents.recheck" => {
+            let hashes = targets(ctrl, params)?;
+            for h in &hashes {
+                s.recheck(h).map_err(e)?;
+            }
+            Ok(json!({ "affected": hashes.len() }))
+        }
+        "torrents.set_location" => {
+            let hashes = targets(ctrl, params)?;
+            let path = str_param(params, "path")?.trim();
+            if path.is_empty() {
+                return Err("'path' must not be empty".into());
+            }
+            for h in &hashes {
+                ctrl.set_location(h, PathBuf::from(path))?;
+            }
+            Ok(json!({ "affected": hashes.len(), "path": path }))
+        }
+        "tags.list" => Ok(json!(ctrl.tags())),
+        "tags.create" => {
+            ctrl.create_tags(&text_list(params, "tags"));
+            Ok(json!(ctrl.tags()))
+        }
+        "tags.remove" => {
+            ctrl.delete_tags(&text_list(params, "tags"));
+            Ok(json!(ctrl.tags()))
+        }
         "categories.list" => Ok(Value::Array(
-            ctrl.categories().iter().map(|(name, path)| json!({ "name": name, "save_path": path })).collect(),
+            ctrl.categories()
+                .iter()
+                .map(|(name, c)| {
+                    json!({ "name": name, "save_path": c.save_path, "ratio_limit": c.limits.ratio_json(), "seed_minutes": c.limits.minutes_json() })
+                })
+                .collect(),
         )),
         "categories.create" => {
             let name = str_param(params, "name")?;
-            ctrl.create_category(name, params.get("save_path").and_then(Value::as_str).unwrap_or(""))?;
+            // Editing an existing category keeps what is not mentioned.
+            let known = ctrl.categories().get(name.trim()).cloned().unwrap_or_default();
+            ctrl.create_category(name, params.get("save_path").and_then(Value::as_str).unwrap_or(&known.save_path))?;
+            let share = |key: &str| params.get(key).map(|v| ShareLimits::limit(v, key)).transpose();
+            let (ratio, minutes) = (share("ratio_limit")?, share("seed_minutes")?);
+            if ratio.is_some() || minutes.is_some() {
+                let limits = ShareLimits {
+                    ratio: ratio.unwrap_or(known.limits.ratio),
+                    seed_minutes: minutes.map_or(known.limits.seed_minutes, |m| m.map(|m| m.map(|m| m as u64))),
+                };
+                ctrl.set_category_limits(name, limits)?;
+            }
             Ok(json!({ "name": name.trim() }))
         }
         "categories.remove" => {
@@ -664,6 +1059,12 @@ pub fn call_as(ctrl: &Controller, method: &str, params: &Value, access: Access) 
             if ferrite_config::field(key).is_some_and(|f| f.user_only) {
                 return Err(format!("{key} can only be changed by the user, in Ferrite's settings or config file"));
             }
+            // Having torrents delete their own files is deleting files.
+            if key == "bittorrent.limit_action" && value == "delete" && access == Access::Agent && !ctrl.config().agents.allow_delete_files {
+                return Err("removing files at a seeding limit can only be chosen by the user, or once the user has enabled \
+                            'Agents may delete files' (agents.allow_delete_files)"
+                    .into());
+            }
             ctrl.set(key, &value)?;
             let field = ferrite_config::field(key).expect("set succeeded");
             Ok(json!({ "key": key, "value": ctrl.config().get(key), "needs_restart": field.restart }))
@@ -681,6 +1082,7 @@ mod tests {
         let mut cfg = SessionConfig::new(dir);
         cfg.listen_port = 0;
         cfg.dht = false;
+        cfg.state_dir = Some(dir.join("state"));
         let session = Session::new(cfg, tokio::runtime::Handle::current()).unwrap();
         let mut config = Config::default();
         config.downloads.save_path = dir.to_path_buf();
@@ -727,5 +1129,98 @@ mod tests {
         assert_eq!(c.reload_if_changed(), Ok(true));
         assert_eq!(c.session.settings().upload_limit, 64 * 1024);
         assert_eq!(c.reload_if_changed(), Ok(false));
+    }
+
+    /// Tick the controller, as a frontend does, until `done`.
+    async fn tick_until(c: &Controller, what: &str, mut done: impl FnMut() -> bool) {
+        for _ in 0..400 {
+            c.tick();
+            if done() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("timed out waiting until {what}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn labels_rules_and_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = controller(dir.path());
+        let incomplete = dir.path().join("incomplete");
+        c.set("downloads.incomplete_path", &incomplete.to_string_lossy()).unwrap();
+        c.set("downloads.incomplete_path_enabled", "true").unwrap();
+
+        // The data is already in the folder for incomplete torrents, so the
+        // torrent is complete as soon as it has been checked.
+        std::fs::create_dir_all(incomplete.join("show")).unwrap();
+        std::fs::write(incomplete.join("show").join("ep.bin"), vec![3u8; 90_000]).unwrap();
+        let torrent = ferrite_engine::create_torrent(&incomplete.join("show"), 32768, &[]).unwrap();
+        let file = dir.path().join("show.torrent");
+        std::fs::write(&file, &torrent).unwrap();
+
+        let added = call(&c, "torrents.add", &json!({ "source": file.to_string_lossy(), "category": "tv", "tags": ["hd", "keep"] })).unwrap();
+        let hash = added["hash"].as_str().unwrap().to_string();
+        assert_eq!(added["save_path"], json!(dir.path().to_string_lossy()), "the save path is where it ends up");
+        assert_eq!(added["download_path"], json!(incomplete.to_string_lossy()));
+        assert_eq!((&added["category"], &added["tags"]), (&json!("tv"), &json!(["hd", "keep"])));
+
+        // Complete: it moves to its save path by itself.
+        let hash_bytes = c.session.torrents()[0].info_hash;
+        tick_until(&c, "the torrent has moved", || {
+            let t = c.session.status(&hash_bytes).unwrap();
+            t.save_dir == dir.path() && t.state == TorrentState::Seeding
+        })
+        .await;
+        assert!(dir.path().join("show").join("ep.bin").exists() && !incomplete.join("show").exists());
+        tick_until(&c, "the move is forgotten", || c.pending_move(&hash_bytes).is_none()).await;
+        assert_eq!(call(&c, "torrents.get", &json!({ "hash": hash })).unwrap()["download_path"], Value::Null);
+
+        // Tags.
+        assert_eq!(call(&c, "torrents.list", &json!({ "tag": "hd" })).unwrap().as_array().unwrap().len(), 1);
+        assert_eq!(call(&c, "torrents.list", &json!({ "tag": "nope" })).unwrap(), json!([]));
+        call(&c, "torrents.set_tags", &json!({ "hash": hash, "remove": ["hd"], "add": "new, keep" })).unwrap();
+        assert_eq!(call(&c, "torrents.get", &json!({ "hash": hash })).unwrap()["tags"], json!(["keep", "new"]));
+        assert_eq!(call(&c, "tags.list", &json!({})).unwrap(), json!(["hd", "keep", "new"]));
+        assert_eq!(call(&c, "tags.remove", &json!({ "tags": ["keep", "hd"] })).unwrap(), json!(["new"]));
+        assert_eq!(call(&c, "torrents.get", &json!({ "hash": hash })).unwrap()["tags"], json!(["new"]));
+        assert!(call(&c, "torrents.set_tags", &json!({ "hash": hash })).is_err());
+
+        // Limits of its own, moving, and checking again.
+        call(&c, "torrents.set_limits", &json!({ "hash": hash, "download_limit": 100, "ratio_limit": "none" })).unwrap();
+        let t = c.session.status(&hash_bytes).unwrap();
+        assert_eq!((t.down_limit, t.up_limit), (100 * 1024, 0));
+        let got = call(&c, "torrents.get", &json!({ "hash": hash })).unwrap();
+        assert_eq!((&got["download_limit"], &got["ratio_limit"], &got["seed_minutes"]), (&json!(100), &json!(-1), &Value::Null));
+        assert!(call(&c, "torrents.set_limits", &json!({ "hash": hash, "ratio_limit": "lots" })).is_err());
+        let elsewhere = dir.path().join("elsewhere");
+        call(&c, "torrents.set_location", &json!({ "hash": hash, "path": elsewhere.to_string_lossy() })).unwrap();
+        tick_until(&c, "the torrent has moved again", || {
+            let t = c.session.status(&hash_bytes).unwrap();
+            t.save_dir == elsewhere && t.state == TorrentState::Seeding
+        })
+        .await;
+        assert_eq!(c.session.status(&hash_bytes).unwrap().down_limit, 100 * 1024, "limits survive a move");
+        call(&c, "torrents.recheck", &json!({ "hash": hash })).unwrap();
+        tick_until(&c, "the check is done", || c.session.status(&hash_bytes).unwrap().state == TorrentState::Seeding).await;
+
+        // A rule on the category: stop seeding at once. What happens then
+        // is the user's choice, and not something a client may change.
+        assert!(call(&c, "settings.set", &json!({ "key": "bittorrent.limit_action", "value": "delete" })).is_err());
+        c.set("bittorrent.limit_action", "remove").unwrap();
+        assert!(call(&c, "categories.create", &json!({ "name": "tv", "ratio_limit": "lots" })).is_err());
+        call(&c, "categories.create", &json!({ "name": "tv", "ratio_limit": "1.5" })).unwrap();
+        assert_eq!(c.categories()["tv"].limits.ratio, Some(Some(1.5)), "numbers may arrive as text");
+        call(&c, "categories.create", &json!({ "name": "tv", "seed_minutes": 0, "ratio_limit": "default", "save_path": "" })).unwrap();
+        let listed = call(&c, "categories.list", &json!({})).unwrap();
+        assert_eq!((&listed[0]["name"], &listed[0]["seed_minutes"], &listed[0]["ratio_limit"]), (&json!("tv"), &json!(0), &Value::Null));
+        tick_until(&c, "the torrent is removed", || c.session.torrents().is_empty()).await;
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        assert!(elsewhere.join("show").join("ep.bin").exists(), "the files are kept");
+
+        // What is remembered survives a restart of the control layer.
+        let again = Controller::new(c.session.clone(), c.config(), dir.path().join("config.toml"));
+        assert_eq!(again.tags(), ["new"]);
+        assert_eq!(again.categories()["tv"].limits.seed_minutes, Some(Some(0)));
     }
 }

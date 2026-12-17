@@ -177,3 +177,60 @@ fn write_all_at(f: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
     }
     Ok(())
 }
+
+impl Storage {
+    /// Move the torrent's files to `new_root`, keeping their relative paths.
+    /// Nothing is overwritten: if a file is already there, or anything else
+    /// fails, the files moved so far are put back and the error returned.
+    pub fn move_to(&self, new_root: &Path) -> io::Result<()> {
+        self.close();
+        let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let result = (|| {
+            for f in &self.files {
+                if !f.path.exists() {
+                    continue;
+                }
+                let rel = f.path.strip_prefix(&self.root).map_err(io::Error::other)?;
+                let to = new_root.join(rel);
+                if to.exists() {
+                    return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} already exists", to.display())));
+                }
+                if let Some(dir) = to.parent() {
+                    std::fs::create_dir_all(dir)?;
+                }
+                move_file(&f.path, &to)?;
+                moved.push((f.path.clone(), to));
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            for (from, to) in moved.iter().rev() {
+                let _ = move_file(to, from);
+            }
+            return result;
+        }
+        // Tidy up the directories the files left behind.
+        for f in &self.files {
+            let mut dir = f.path.parent();
+            while let Some(d) = dir {
+                if d == self.root || !d.starts_with(&self.root) || std::fs::remove_dir(d).is_err() {
+                    break;
+                }
+                dir = d.parent();
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Rename, or copy and delete when the target is on another volume.
+fn move_file(from: &Path, to: &Path) -> io::Result<()> {
+    if std::fs::rename(from, to).is_ok() {
+        return Ok(());
+    }
+    if let Err(e) = std::fs::copy(from, to) {
+        let _ = std::fs::remove_file(to);
+        return Err(e);
+    }
+    std::fs::remove_file(from)
+}

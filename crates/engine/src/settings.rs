@@ -74,11 +74,16 @@ pub(crate) struct Limiter {
 }
 
 impl Limiter {
-    fn new() -> Limiter {
+    pub(crate) fn new() -> Limiter {
         Limiter { rate: AtomicU64::new(0), bucket: Mutex::new((0.0, Instant::now())) }
     }
 
-    fn set_rate(&self, rate: u64) {
+    /// Bytes per second; 0 is unlimited.
+    pub(crate) fn rate(&self) -> u64 {
+        self.rate.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_rate(&self, rate: u64) {
         if self.rate.swap(rate, Ordering::Relaxed) != rate {
             *self.bucket.lock().unwrap() = (0.0, Instant::now());
         }

@@ -165,3 +165,20 @@ label.col > span, .caption { font-size: 12.5px; color: var(--dim); }
 .filters, footer { scrollbar-width: none; }
 .field:disabled, input[type=checkbox]:disabled { opacity: .5; cursor: not-allowed; }
 @media (max-width: 640px) { td.name { width: 55%; } header { gap: 6px; padding: 8px 10px; } .sep, .brand span { display: none; } }
+.filters .spacer { flex: 1; }
+.field.pick { height: 28px; font-size: 12.5px; padding: 0 8px; flex: none; max-width: 190px; }
+td.c-tags { max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.quad { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+.pair .field, .quad .field { width: 100%; }
+.inline { display: flex; gap: 8px; } .inline .field { flex: 1; min-width: 0; }
+.labels { display: grid; grid-template-columns: minmax(90px, 1fr) 2fr 110px 120px auto; gap: 6px 10px; align-items: center; }
+.labels .field { width: 100%; min-width: 0; } .labels .path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tags { display: flex; flex-wrap: wrap; gap: 6px; }
+.tag { display: inline-flex; align-items: center; gap: 6px; padding: 3px 4px 3px 10px; border-radius: 12px; background: var(--raised); border: 1px solid var(--line); font-size: 12.5px; }
+.tag button { border: 0; background: none; color: var(--dim); cursor: pointer; padding: 0 5px; font-size: 11px; border-radius: 8px; }
+.tag button:hover { color: var(--red); }
+dialog h3 { margin: 6px 0 0; font-size: 13px; }
+.s-moving::before, .s-moving i { background: var(--amber); }
+@media (max-width: 1300px) { .c-tags { display: none; } }
+@media (max-width: 640px) { .quad { grid-template-columns: 1fr 1fr; } .labels { grid-template-columns: 1fr 1fr; } .field.pick { max-width: 130px; } }

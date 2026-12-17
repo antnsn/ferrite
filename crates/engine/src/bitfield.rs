@@ -50,6 +50,15 @@ impl Bitfield {
     pub fn count(&self) -> u32 {
         self.ones
     }
+    /// Every bit set.
+    pub fn full(len: u32) -> Self {
+        let mut b = Bitfield::new(len);
+        for i in 0..len {
+            b.set(i);
+        }
+        b
+    }
+
     pub fn is_full(&self) -> bool {
         self.ones == self.len
     }

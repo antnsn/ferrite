@@ -59,6 +59,8 @@ pub enum TorrentState {
     /// Waiting for a free slot in the queue.
     Queued,
     Paused,
+    /// Its files are being moved to another folder.
+    Moving,
     Error,
 }
 
@@ -83,6 +85,11 @@ pub struct TorrentStatus {
     pub peers: usize,
     pub seeds: usize,
     pub eta: Option<Duration>,
+    /// This torrent's own speed limits in bytes per second; 0 is none.
+    pub down_limit: u64,
+    pub up_limit: u64,
+    /// Seeding stopped because a share limit was reached.
+    pub limit_reached: bool,
 }
 
 /// One file of a torrent.
@@ -102,6 +109,9 @@ pub struct AddOptions {
     pub paused: Option<bool>,
     /// Per file, in the torrent's order: true excludes it. Missing entries mean "download".
     pub skip: Vec<bool>,
+    /// Trust that the data in the save directory is complete instead of
+    /// hashing it first.
+    pub skip_check: bool,
 }
 
 #[derive(Clone)]
@@ -434,7 +444,7 @@ impl Session {
             (Some((_, o)), _) => (
                 o.save_dir.unwrap_or_else(|| self.download_dir()),
                 o.paused.unwrap_or_else(|| self.settings().start_paused),
-                None,
+                o.skip_check.then(|| Bitfield::full(meta.piece_count())),
                 0,
                 0,
                 o.skip,
@@ -485,7 +495,10 @@ impl Session {
     pub fn resume(&self, hash: &InfoHash) -> Result<(), Error> {
         let e = self.entry(hash)?;
         match &e {
-            Entry::Torrent(t) => t.state.lock().unwrap().error = None,
+            Entry::Torrent(t) => {
+                t.state.lock().unwrap().error = None;
+                t.limit_reached.store(false, Ordering::Relaxed);
+            }
             Entry::Magnet(m) => m.state.lock().unwrap().error = None,
         }
         e.control().send_replace(Control::Run);
@@ -597,6 +610,91 @@ impl Session {
         };
         t.ratio_limit.store(ratio, Ordering::Relaxed);
         t.seed_limit.store(time, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Swap a torrent for a fresh one over the same metadata, keeping its
+    /// place in the queue, its counters and its limits. `have` of `None`
+    /// hashes the data again.
+    fn respawn(&self, old: &Arc<Torrent>, save_dir: PathBuf, have: Option<Bitfield>, control: Control) -> Option<Arc<Torrent>> {
+        let mut torrents = self.inner.torrents.lock().unwrap();
+        let pos = torrents.iter().position(|e| matches!(e, Entry::Torrent(t) if Arc::ptr_eq(t, old)))?;
+        // The old one must not write resume data over its successor's.
+        old.removed.store(true, Ordering::Relaxed);
+        old.control.send_replace(Control::Stop);
+        let skip = old.state.lock().unwrap().skip.clone();
+        let uploaded = old.uploaded.load(Ordering::Relaxed);
+        let t = self.spawn_torrent(old.meta.clone(), save_dir, have, control == Control::Pause, uploaded, &skip, Vec::new());
+        if control == Control::Queued {
+            t.control.send_replace(Control::Queued);
+        }
+        t.seed_secs.store(old.seed_secs.load(Ordering::Relaxed), Ordering::Relaxed);
+        t.ratio_limit.store(old.ratio_limit.load(Ordering::Relaxed), Ordering::Relaxed);
+        t.seed_limit.store(old.seed_limit.load(Ordering::Relaxed), Ordering::Relaxed);
+        t.down_limit.set_rate(old.down_limit.rate());
+        t.up_limit.set_rate(old.up_limit.rate());
+        t.limit_reached.store(old.limit_reached.load(Ordering::Relaxed), Ordering::Relaxed);
+        torrents[pos] = Entry::Torrent(t.clone());
+        Some(t)
+    }
+
+    /// Hash the torrent's data again and keep only what verifies. Does
+    /// nothing while a check or a move is already under way.
+    pub fn recheck(&self, hash: &InfoHash) -> Result<(), Error> {
+        let Entry::Torrent(t) = self.entry(hash)? else { return Ok(()) };
+        if t.state.lock().unwrap().checking || t.moving.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let control = *t.control.borrow();
+        self.respawn(&t, t.save_dir.clone(), None, control);
+        self.inner.requeue();
+        Ok(())
+    }
+
+    /// Move a torrent's files to another folder and carry on from there.
+    /// The move runs in the background ([`TorrentState::Moving`]); if it
+    /// fails the files stay where they were and the torrent shows the error.
+    /// Not available until a magnet link has its metadata.
+    pub fn set_location(&self, hash: &InfoHash, dir: PathBuf) -> Result<(), Error> {
+        let Entry::Torrent(t) = self.entry(hash)? else { return Err(Error::NotFound) };
+        if dir == t.save_dir {
+            return Ok(());
+        }
+        if t.state.lock().unwrap().checking || t.moving.swap(true, Ordering::Relaxed) {
+            return Err(Error::Io(std::io::Error::other("the torrent is busy; try again when it has finished checking or moving")));
+        }
+        let control = *t.control.borrow();
+        // Keep what is known about the data before the peers are let go.
+        t.save_resume(&self.inner.ctx);
+        t.control.send_replace(Control::Stop);
+        let session = self.clone();
+        self.inner.rt.spawn(async move {
+            // Let peer tasks wind down so no write races the move.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let (t2, to) = (t.clone(), dir.clone());
+            let moved = tokio::task::spawn_blocking(move || t2.storage.move_to(&to)).await;
+            let have = t.state.lock().unwrap().have.clone();
+            let (place, error) = match moved {
+                Ok(Ok(())) => (dir, None),
+                Ok(Err(e)) => (t.save_dir.clone(), Some(format!("could not move the files: {e}"))),
+                Err(e) => (t.save_dir.clone(), Some(format!("could not move the files: {e}"))),
+            };
+            if let Some(new) = session.respawn(&t, place, Some(have), control) {
+                new.state.lock().unwrap().error = error;
+                new.save_resume(&session.inner.ctx);
+            }
+            session.inner.requeue();
+        });
+        Ok(())
+    }
+
+    /// Speed limits for one torrent in bytes per second, on top of the
+    /// session's; 0 is none. Not persisted, and not available until a
+    /// magnet link has its metadata.
+    pub fn set_rate_limits(&self, hash: &InfoHash, down: u64, up: u64) -> Result<(), Error> {
+        let Entry::Torrent(t) = self.entry(hash)? else { return Err(Error::NotFound) };
+        t.down_limit.set_rate(down);
+        t.up_limit.set_rate(up);
         Ok(())
     }
 
@@ -720,6 +818,9 @@ fn magnet_status(m: &MagnetJob) -> TorrentStatus {
         peers: st.active,
         seeds: 0,
         eta: None,
+        down_limit: 0,
+        up_limit: 0,
+        limit_reached: false,
     }
 }
 
@@ -729,7 +830,9 @@ fn torrent_status(t: &Torrent) -> TorrentStatus {
     // Sizes and progress cover the files selected for download.
     let total = st.wanted_bytes;
     let complete = st.is_done();
-    let state = if st.checking {
+    let state = if t.moving.load(Ordering::Relaxed) {
+        TorrentState::Moving
+    } else if st.checking {
         TorrentState::Checking
     } else if st.error.is_some() {
         TorrentState::Error
@@ -766,6 +869,9 @@ fn torrent_status(t: &Torrent) -> TorrentStatus {
         peers: st.peers.len(),
         seeds: st.peers.values().filter(|p| p.seed).count(),
         eta,
+        down_limit: t.down_limit.rate(),
+        up_limit: t.up_limit.rate(),
+        limit_reached: t.limit_reached.load(Ordering::Relaxed),
     }
 }
 

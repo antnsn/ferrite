@@ -48,6 +48,7 @@ pub fn format_state(t: &TorrentStatus) -> String {
         TorrentState::Downloading => "Downloading".into(),
         TorrentState::Seeding => "Seeding".into(),
         TorrentState::Queued => "Queued".into(),
+        TorrentState::Moving => "Moving".into(),
         TorrentState::Paused if t.completed == t.total_size => "Completed".into(),
         TorrentState::Paused => "Paused".into(),
         TorrentState::Error => match &t.error {

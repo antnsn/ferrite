@@ -135,8 +135,13 @@ fn hashes(s: &Session, form: &Form) -> Vec<InfoHash> {
     }
 }
 
-fn state_name(t: &TorrentStatus) -> &'static str {
+fn state_name(t: &TorrentStatus, pending_move: bool) -> &'static str {
     let done = t.total_size > 0 && t.completed == t.total_size;
+    // Complete, but not yet out of the folder for incomplete torrents: a
+    // client must not pick the files up from there.
+    if done && pending_move && t.state != TorrentState::Error && t.state != TorrentState::Checking {
+        return "moving";
+    }
     match t.state {
         TorrentState::Metadata => "metaDL",
         TorrentState::Checking if done => "checkingUP",
@@ -150,6 +155,7 @@ fn state_name(t: &TorrentStatus) -> &'static str {
         TorrentState::Queued => "queuedDL",
         TorrentState::Paused if done => "pausedUP",
         TorrentState::Paused => "pausedDL",
+        TorrentState::Moving => "moving",
         TorrentState::Error => "error",
     }
 }
@@ -179,6 +185,8 @@ fn torrent_json(ctrl: &Controller, t: &TorrentStatus, position: usize, now: u64)
     let s = &ctrl.session;
     let limits = ctrl.share_limits(&t.info_hash);
     let category = ctrl.category_of(&t.info_hash);
+    let pending = ctrl.pending_move(&t.info_hash);
+    let (down_kib, up_kib) = ctrl.rate_limits(&t.info_hash);
     json!({
         "hash": hex(&t.info_hash),
         "name": t.name,
@@ -186,10 +194,13 @@ fn torrent_json(ctrl: &Controller, t: &TorrentStatus, position: usize, now: u64)
         "total_size": t.total_size,
         "progress": t.progress,
         "eta": t.eta.map_or(ETA_UNKNOWN, |d| d.as_secs().min(ETA_UNKNOWN)),
-        "state": state_name(t),
+        "state": state_name(t, pending.is_some()),
         "category": category,
-        "tags": "",
-        "save_path": path_text(&t.save_dir),
+        "tags": ctrl.tags_of(&t.info_hash).join(", "),
+        "save_path": path_text(pending.as_deref().unwrap_or(&t.save_dir)),
+        "download_path": if pending.is_some() { path_text(&t.save_dir) } else { String::new() },
+        "dl_limit": if down_kib == 0 { -1 } else { (down_kib * 1024) as i64 },
+        "up_limit": if up_kib == 0 { -1 } else { (up_kib * 1024) as i64 },
         "content_path": path_text(&content_path(s, t)),
         "root_path": "",
         "ratio": if t.total_size > 0 { t.uploaded as f64 / t.total_size as f64 } else { 0.0 },
@@ -226,8 +237,10 @@ fn preferences(ctrl: &Controller) -> Value {
         "max_seeding_time": if cfg.bittorrent.seed_time_limit_enabled { cfg.bittorrent.seed_time_limit as i64 } else { -1 },
         "max_inactive_seeding_time_enabled": false,
         "max_inactive_seeding_time": -1,
-        // 0 = pause, which is what Ferrite does at a seeding limit.
-        "max_ratio_act": 0,
+        // 0 = pause, 1 = remove, 3 = remove with files.
+        "max_ratio_act": match cfg.bittorrent.limit_action.as_str() { "remove" => 1, "delete" => 3, _ => 0 },
+        "temp_path_enabled": cfg.downloads.incomplete_path_enabled,
+        "temp_path": path_text(&cfg.downloads.incomplete_path),
         "queueing_enabled": cfg.bittorrent.queueing,
         "max_active_downloads": cfg.bittorrent.max_active_downloads,
         "max_active_uploads": cfg.bittorrent.max_active_uploads,
@@ -263,6 +276,9 @@ fn add(ctrl: &Controller, form: &Form) -> Result<(), String> {
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)
         .or_else(|| category.and_then(|c| ctrl.category_save_path(c)));
+    let (save_dir, move_to) = ctrl.destination(save_dir);
+    let tags: Vec<String> = form.get("tags").unwrap_or("").split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect();
+    let skip_check = form.flag("skip_checking").unwrap_or(false);
     // "stopped" is the name from qBittorrent 5; "paused" the one we advertise.
     let paused = form.flag("paused").or(form.flag("stopped"));
     let limits = ShareLimits {
@@ -272,7 +288,7 @@ fn add(ctrl: &Controller, form: &Form) -> Result<(), String> {
 
     let mut added = Vec::new();
     for (_, bytes) in form.files.iter().filter(|(name, _)| name == "torrents") {
-        let options = AddOptions { save_dir: save_dir.clone(), paused, skip: Vec::new() };
+        let options = AddOptions { save_dir: save_dir.clone(), paused, skip: Vec::new(), skip_check };
         added.push(s.add_torrent_with(bytes, options).map_err(|e| e.to_string())?);
     }
     for url in form.get("urls").unwrap_or("").lines().map(str::trim).filter(|u| !u.is_empty()) {
@@ -291,6 +307,8 @@ fn add(ctrl: &Controller, form: &Form) -> Result<(), String> {
         return Err("nothing to add".into());
     }
     for hash in &added {
+        ctrl.move_when_complete(hash, move_to.clone());
+        ctrl.add_tags(hash, &tags);
         if let Some(c) = category {
             ctrl.set_category(hash, c)?;
         }
@@ -299,6 +317,10 @@ fn add(ctrl: &Controller, form: &Form) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn tag_list(form: &Form) -> Vec<String> {
+    form.get("tags").unwrap_or("").split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect()
 }
 
 /// Handle a signed-in `/api/v2/...` request. Runs on a blocking thread.
@@ -329,12 +351,18 @@ pub fn handle(ctrl: &Controller, req: &Request) -> Response {
         }
         "torrents/info" => {
             let category = form.get("category");
+            let tag = form.get("tag");
             let wanted: Option<Vec<InfoHash>> = form.get("hashes").map(|l| l.split('|').filter_map(parse_hash).collect());
             let list: Vec<Value> = s
                 .torrents()
                 .iter()
                 .enumerate()
                 .filter(|(_, t)| category.is_none_or(|c| ctrl.category_of(&t.info_hash) == c))
+                // An empty tag asks for the untagged ones.
+                .filter(|(_, t)| tag.is_none_or(|tag| {
+                    let tags = ctrl.tags_of(&t.info_hash);
+                    if tag.is_empty() { tags.is_empty() } else { tags.iter().any(|t| t == tag) }
+                }))
                 .filter(|(_, t)| wanted.as_ref().is_none_or(|w| w.contains(&t.info_hash)))
                 .map(|(i, t)| torrent_json(ctrl, t, i, now))
                 .collect();
@@ -346,7 +374,7 @@ pub fn handle(ctrl: &Controller, req: &Request) -> Response {
                 json!({
                     "hash": hex(&t.info_hash),
                     "name": t.name,
-                    "save_path": path_text(&t.save_dir),
+                    "save_path": path_text(ctrl.pending_move(&t.info_hash).as_deref().unwrap_or(&t.save_dir)),
                     "seeding_time": s.seed_time(&t.info_hash).map_or(0, |d| d.as_secs()),
                     "total_size": t.total_size,
                     "total_downloaded": t.downloaded,
@@ -435,7 +463,7 @@ pub fn handle(ctrl: &Controller, req: &Request) -> Response {
             let map: serde_json::Map<String, Value> = ctrl
                 .categories()
                 .into_iter()
-                .map(|(name, path)| (name.clone(), json!({ "name": name, "savePath": path })))
+                .map(|(name, c)| (name.clone(), json!({ "name": name, "savePath": c.save_path })))
                 .collect();
             Response::json("200 OK", Value::Object(map))
         }
@@ -460,8 +488,61 @@ pub fn handle(ctrl: &Controller, req: &Request) -> Response {
             }
             ok()
         }
-        // Accepted and ignored: tags are not implemented, and data is always verified.
-        "torrents/addTags" | "torrents/removeTags" | "torrents/createTags" | "torrents/recheck" | "torrents/reannounce" => ok(),
+        "torrents/tags" => Response::json("200 OK", json!(ctrl.tags())),
+        "torrents/createTags" => {
+            ctrl.create_tags(&tag_list(&form));
+            ok()
+        }
+        "torrents/deleteTags" => {
+            ctrl.delete_tags(&tag_list(&form));
+            ok()
+        }
+        "torrents/addTags" | "torrents/removeTags" => {
+            let tags = tag_list(&form);
+            for h in hashes(s, &form) {
+                if req.path.ends_with("addTags") {
+                    ctrl.add_tags(&h, &tags);
+                } else {
+                    // No tags given takes them all off, as in qBittorrent.
+                    ctrl.remove_tags(&h, &tags);
+                }
+            }
+            ok()
+        }
+        "torrents/recheck" => {
+            for h in hashes(s, &form) {
+                let _ = s.recheck(&h);
+            }
+            ok()
+        }
+        "torrents/setLocation" => {
+            let Some(to) = form.get("location").map(str::trim).filter(|p| !p.is_empty()) else {
+                return Response::text("400 Bad Request", "location is empty");
+            };
+            for h in hashes(s, &form) {
+                if let Err(e) = ctrl.set_location(&h, PathBuf::from(to)) {
+                    return Response::text("409 Conflict", &e);
+                }
+            }
+            ok()
+        }
+        "torrents/setDownloadLimit" | "torrents/setUploadLimit" => {
+            // Bytes per second; 0 or less means unlimited.
+            let Some(limit) = form.get("limit").and_then(|l| l.trim().parse::<i64>().ok()) else {
+                return Response::text("400 Bad Request", "limit is missing");
+            };
+            let kib = (limit.max(0) as u64).div_ceil(1024);
+            for h in hashes(s, &form) {
+                if req.path.ends_with("setDownloadLimit") {
+                    ctrl.set_rate_limits(&h, Some(kib), None);
+                } else {
+                    ctrl.set_rate_limits(&h, None, Some(kib));
+                }
+            }
+            ok()
+        }
+        // Accepted and ignored: announces follow the trackers' own intervals.
+        "torrents/reannounce" => ok(),
         _ => not_found(),
     }
 }

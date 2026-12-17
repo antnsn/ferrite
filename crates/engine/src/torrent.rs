@@ -15,6 +15,7 @@ use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 
 use crate::bitfield::Bitfield;
 use crate::metainfo::Metainfo;
+use crate::settings::Limiter;
 use crate::storage::Storage;
 use crate::tracker::{self, AnnounceParams, Event};
 use crate::{BLOCK_SIZE, hex, peer};
@@ -384,6 +385,13 @@ pub(crate) struct Torrent {
     /// session, -1 means no limit. Ratio in thousandths, time in seconds.
     pub ratio_limit: AtomicI64,
     pub seed_limit: AtomicI64,
+    /// This torrent's own speed limits, on top of the session's.
+    pub down_limit: Limiter,
+    pub up_limit: Limiter,
+    /// Seeding stopped because a share limit was reached; cleared on resume.
+    pub limit_reached: AtomicBool,
+    /// Its files are being moved; a replacement takes over when that ends.
+    pub moving: AtomicBool,
 }
 
 /// What we persist per torrent besides the `.torrent` itself.
@@ -439,6 +447,10 @@ impl Torrent {
             seed_secs: AtomicU64::new(0),
             ratio_limit: AtomicI64::new(-2),
             seed_limit: AtomicI64::new(-2),
+            down_limit: Limiter::new(),
+            up_limit: Limiter::new(),
+            limit_reached: AtomicBool::new(false),
+            moving: AtomicBool::new(false),
         };
         (t, need_check)
     }
@@ -613,6 +625,7 @@ pub(crate) async fn run(t: Arc<Torrent>, ctx: Arc<Ctx>, need_check: bool) {
                 && ((ratio > 0 && up.saturating_mul(1000) / t.meta.total_length.max(1) >= ratio)
                     || (time > 0 && t.seed_secs.load(Ordering::Relaxed) >= time))
             {
+                t.limit_reached.store(true, Ordering::Relaxed);
                 t.control.send_replace(Control::Pause);
                 t.save_resume(&ctx);
                 continue;
