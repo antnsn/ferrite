@@ -156,8 +156,8 @@ off instead), and µTP hole punching. Categories, tags, per-torrent limits,
 cross-seeding and RSS are in the web interface and the API, not yet in the
 desktop app.
 
-Protocol encryption and µTP have so far been tested between Ferrite
-instances only, not against other clients.
+Protocol encryption and µTP are tested against qBittorrent 5.3 (libtorrent)
+in both directions, by hand; the automated tests run Ferrite against itself.
 
 ## Documentation
 
