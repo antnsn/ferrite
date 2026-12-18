@@ -237,6 +237,8 @@ struct Inner {
     conns: Mutex<HashMap<Key, mpsc::Sender<Vec<u8>>>>,
     incoming: mpsc::Sender<(UtpStream, SocketAddr)>,
     accepting: AtomicBool,
+    /// Turn connections away without a word, rather than with a reset.
+    silent: AtomicBool,
     /// Per-mille of outgoing packets to lose, to test recovery.
     #[cfg(test)]
     loss: std::sync::atomic::AtomicU32,
@@ -258,6 +260,7 @@ impl Utp {
             conns: Mutex::new(HashMap::new()),
             incoming,
             accepting: AtomicBool::new(true),
+            silent: AtomicBool::new(false),
             #[cfg(test)]
             loss: std::sync::atomic::AtomicU32::new(0),
         };
@@ -266,6 +269,12 @@ impl Utp {
 
     pub fn set_accepting(&self, on: bool) {
         self.inner.accepting.store(on, Ordering::Relaxed);
+    }
+
+    /// While not accepting, say nothing at all to those who try. Otherwise
+    /// they are told no, which lets them move on to TCP at once.
+    pub fn set_silent(&self, on: bool) {
+        self.inner.silent.store(on, Ordering::Relaxed);
     }
 
     /// A datagram that is not the DHT's arrived on `sock`.
@@ -284,6 +293,11 @@ impl Utp {
         }
         if h.kind == ST_SYN {
             if !self.inner.accepting.load(Ordering::Relaxed) || conns.len() >= MAX_CONNECTIONS {
+                if !self.inner.silent.load(Ordering::Relaxed) {
+                    // The id on a SYN is the one its sender listens on.
+                    let reset = Header { kind: ST_RESET, conn_id: h.conn_id, timestamp: now_micros(), timestamp_diff: 0, wnd: 0, seq: 0, ack: h.seq };
+                    let _ = sock.try_send_to(&encode(&reset, None, &[]), addr);
+                }
                 return;
             }
             let (tx, rx) = mpsc::channel(QUEUE);
@@ -982,14 +996,32 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(20));
         assert_eq!(a.connections(), 0);
 
-        // An endpoint that takes no connections ignores the request.
+        // An endpoint that takes no connections turns the request down,
+        // or, told to keep quiet, ignores it.
         let (b, mut b_accepted, b_addr) = endpoint().await;
         b.set_accepting(false);
+        b.set_silent(true);
         let syn = Header { kind: ST_SYN, conn_id: 7, timestamp: 0, timestamp_diff: 0, wnd: 1000, seq: 1, ack: 0 };
         silent.send_to(&encode(&syn, None, &[]), b_addr).await.unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
+        b.set_silent(false);
+        silent.send_to(&encode(&Header { conn_id: 8, ..syn }, None, &[]), b_addr).await.unwrap();
+        let mut buf = [0u8; 64];
+        loop {
+            let (n, _) = tokio::time::timeout(Duration::from_secs(5), silent.recv_from(&mut buf)).await.unwrap().unwrap();
+            let (h, _, _) = parse(&buf[..n]).unwrap();
+            assert_ne!(h.conn_id, 7, "the first request went unanswered");
+            if h.conn_id == 8 {
+                assert_eq!((h.kind, h.ack), (ST_RESET, 1));
+                break;
+            }
+        }
         assert!(b_accepted.try_recv().is_err());
         assert_eq!(b.connections(), 0);
+        // An attempt to connect fails at once, not after a wait.
+        let started = Instant::now();
+        assert_eq!(a.connect(b_addr).await.err().unwrap().kind(), io::ErrorKind::ConnectionReset);
+        assert!(started.elapsed() < Duration::from_secs(1));
 
         // A packet for a connection that does not exist is answered with a reset.
         let stray = Header { kind: ST_DATA, conn_id: 99, timestamp: 0, timestamp_diff: 0, wnd: 0, seq: 5, ack: 0 };

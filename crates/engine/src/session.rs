@@ -782,6 +782,9 @@ impl Inner {
         }
         if let Some(utp) = &self.ctx.utp {
             utp.set_accepting(!proxy_only && self.ctx.live.transport() != Transport::Tcp);
+            // Behind a proxy our address answers nothing; otherwise a peer
+            // that is told no can try TCP without waiting.
+            utp.set_silent(proxy_only);
         }
     }
 
