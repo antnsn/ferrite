@@ -57,6 +57,7 @@ pub struct Settings {
     /// Ask the router (UPnP, else NAT-PMP) to forward the listening port.
     pub upnp: bool,
     pub encryption: Encryption,
+    pub transport: crate::Transport,
     /// HTTP trackers are reached through this proxy.
     pub proxy: Option<crate::Proxy>,
     /// Peer connections go through the proxy too.
@@ -86,6 +87,7 @@ impl Settings {
             max_active_torrents: 0,
             upnp: false,
             encryption: Encryption::Allow,
+            transport: crate::Transport::Both,
             proxy: None,
             proxy_peers: true,
             proxy_only: false,
@@ -165,6 +167,7 @@ pub(crate) struct Live {
     proxied_http: RwLock<Option<Result<reqwest::Client, String>>>,
     proxy_only: AtomicBool,
     encryption: std::sync::atomic::AtomicU8,
+    transport: std::sync::atomic::AtomicU8,
     /// Connections refused because of the filter.
     pub refused: AtomicU64,
 }
@@ -189,6 +192,7 @@ impl Live {
             proxied_http: RwLock::new(None),
             proxy_only: AtomicBool::new(false),
             encryption: std::sync::atomic::AtomicU8::new(0),
+            transport: std::sync::atomic::AtomicU8::new(0),
         };
         live.set_proxy(&settings);
         live.apply(settings);
@@ -206,6 +210,7 @@ impl Live {
         self.ratio_limit_milli.store(milli, Ordering::Relaxed);
         self.seed_time_limit_secs.store(s.seed_time_limit.map_or(0, |d| d.as_secs().max(1)), Ordering::Relaxed);
         self.encryption.store(s.encryption as u8, Ordering::Relaxed);
+        self.transport.store(s.transport as u8, Ordering::Relaxed);
         let proxy_changed = {
             let old = self.settings.lock().unwrap();
             (&old.proxy, old.proxy_peers, old.proxy_only) != (&s.proxy, s.proxy_peers, s.proxy_only)
@@ -234,6 +239,19 @@ impl Live {
                 .build()
                 .map_err(|e| e.to_string())
         });
+    }
+
+    pub fn transport(&self) -> crate::Transport {
+        match self.transport.load(Ordering::Relaxed) {
+            1 => crate::Transport::Tcp,
+            2 => crate::Transport::Utp,
+            _ => crate::Transport::Both,
+        }
+    }
+
+    /// Whether peer connections go through a proxy.
+    pub fn proxies_peers(&self) -> bool {
+        self.peer_proxy.read().unwrap().is_some()
     }
 
     pub fn encryption(&self) -> Encryption {

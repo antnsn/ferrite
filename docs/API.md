@@ -188,6 +188,12 @@ fallback, either accepted), `require` (RC4 both ways, nothing else) or
 `disable`. With `allow` the handshake is obfuscated but the payload stays
 plain when the peer agrees, so it costs no throughput.
 
+`bittorrent.transport` is `both` (TCP first, then µTP for a peer that TCP
+did not reach; both accepted), `tcp` or `utp`. µTP shares the UDP port
+with the DHT. It cannot go through a proxy: while peers use one,
+connections are TCP whatever this says, and with `proxy.only` incoming
+µTP is refused too.
+
 `connection.upnp` forwards the listening port with UPnP and, when no UPnP
 router answers, NAT-PMP; `status.port_forwarding.method` says which.
 

@@ -28,6 +28,8 @@ All three share the same engine, the same `config.toml` and the same control API
 - Global speed limits with an alternative set that can follow a schedule,
   limits per torrent, connection limits
 - Protocol encryption (MSE/PE): allowed, required or off
+- µTP alongside TCP, with LEDBAT congestion control that yields to your
+  other traffic
 - IP filtering: blocklists in eMule, PeerGuardian or plain format, plus
   addresses you ban yourself
 - Categories with their own save path, and tags
@@ -145,13 +147,17 @@ that would let them run programs or widen their own access.
 
 ## Status
 
-Wanted, in rough order: a macOS app, a Linux app, and then the protocol
-features below. [docs/SHELLS.md](docs/SHELLS.md) is the guide for the first two.
+Wanted next: a macOS app and a Linux app. [docs/SHELLS.md](docs/SHELLS.md)
+is the guide for both.
 
-Not there yet: protocol encryption, µTP, proxies, IP filtering, NAT-PMP,
-IPv6 DHT, a speed-limit schedule, RSS, and desktop apps for macOS and
-Linux. Categories, tags, per-torrent limits and cross-seeding are in the web
-interface and the API, not yet in the desktop app.
+Not there yet: desktop apps for macOS and Linux, SOCKS5 for UDP (the DHT,
+UDP trackers and µTP do not go through a proxy; `proxy.only` switches them
+off instead), and µTP hole punching. Categories, tags, per-torrent limits,
+cross-seeding and RSS are in the web interface and the API, not yet in the
+desktop app.
+
+Protocol encryption and µTP have so far been tested between Ferrite
+instances only, not against other clients.
 
 ## Documentation
 

@@ -618,6 +618,57 @@ async fn protocol_encryption() {
     }
 }
 
+/// Peers connect over µTP where the settings ask for it, with or without
+/// encryption on top, and not at all where one side takes only TCP and the
+/// other only µTP.
+#[tokio::test(flavor = "multi_thread")]
+async fn utp_transport() {
+    use ferrite_engine::Encryption::{Allow, Require};
+    use ferrite_engine::Transport::{Both, Tcp, Utp};
+    let seed_dir = tempfile::tempdir().unwrap();
+    let data = random_bytes(3_000_001);
+    std::fs::write(seed_dir.path().join("data.bin"), &data).unwrap();
+    let torrent = create_torrent(&seed_dir.path().join("data.bin"), 65536, &[]).unwrap();
+    let rt = tokio::runtime::Handle::current();
+    let seeder = Session::new(config(seed_dir.path(), None), rt.clone()).unwrap();
+    let hash = seeder.add_torrent_bytes(&torrent, None).unwrap();
+    wait_for(&seeder, &hash, TorrentState::Seeding).await;
+    let addr: SocketAddr = ([127, 0, 0, 1], seeder.listen_port()).into();
+
+    for (seeding, leeching, encryption, works) in [
+        (Both, Utp, Allow, true),
+        (Both, Utp, Require, true),
+        (Utp, Utp, Allow, true),
+        // TCP is turned away, and µTP is tried next.
+        (Utp, Both, Allow, true),
+        (Tcp, Both, Allow, true),
+        (Tcp, Utp, Allow, false),
+        (Utp, Tcp, Allow, false),
+    ] {
+        let mut s = seeder.settings();
+        (s.transport, s.encryption) = (seeding, encryption);
+        seeder.apply_settings(s);
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path(), None);
+        (cfg.settings.transport, cfg.settings.encryption) = (leeching, encryption);
+        let leecher = Session::new(cfg, rt.clone()).unwrap();
+        leecher.add_torrent_bytes(&torrent, None).unwrap();
+        if works {
+            leecher.add_peer(&hash, addr).unwrap();
+            wait_for(&leecher, &hash, TorrentState::Seeding).await;
+            assert!(std::fs::read(dir.path().join("data.bin")).unwrap() == data, "{seeding:?} -> {leeching:?}");
+        } else {
+            for _ in 0..8 {
+                let _ = leecher.add_peer(&hash, addr);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert_eq!(leecher.status(&hash).unwrap().completed, 0, "{seeding:?} -> {leeching:?}");
+            assert_eq!(seeder.connections(), 0);
+        }
+        leecher.shutdown();
+    }
+}
+
 /// A stand-in proxy speaking SOCKS5 and HTTP (CONNECT, and plain requests
 /// with an absolute URL). Records the port of everything it connects to.
 /// `auth` is (user, password, base64 of "user:password").

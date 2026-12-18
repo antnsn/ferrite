@@ -52,6 +52,9 @@ pub(crate) struct Dht {
     nets: Vec<Net>,
 }
 
+/// Datagrams for the DHT, from whoever reads the socket.
+pub(crate) type Incoming = mpsc::Receiver<(Vec<u8>, SocketAddr)>;
+
 /// The node on one address family.
 #[derive(Clone)]
 struct Net {
@@ -65,8 +68,8 @@ impl Dht {
     /// Start the node on already bound sockets, one per address family
     /// that is available. Must be called inside the runtime.
     pub fn start(
-        v4: Option<std::net::UdpSocket>,
-        v6: Option<std::net::UdpSocket>,
+        v4: Option<(Arc<UdpSocket>, Incoming)>,
+        v6: Option<(Arc<UdpSocket>, Incoming)>,
         bootstrap: Vec<String>,
         state_dir: Option<PathBuf>,
     ) -> Option<Dht> {
@@ -77,18 +80,14 @@ impl Dht {
 
         let mut nets = Vec::new();
         for (sock, v6) in [(v4, false), (v6, true)] {
-            let Some(sock) = sock else { continue };
-            if sock.set_nonblocking(true).is_err() {
-                continue;
-            }
-            let Ok(sock) = UdpSocket::from_std(sock) else { continue };
+            let Some((sock, incoming)) = sock else { continue };
             let (tx, rx) = mpsc::unbounded_channel();
             let nodes = Arc::new(AtomicUsize::new(0));
             let state_path = state_dir.as_ref().map(|d| d.join(if v6 { "dht6.dat" } else { "dht.dat" }));
             let mut actor = Actor::new(sock, v6, nodes.clone(), state_path);
             actor.bootstrap = literal.iter().copied().filter(|a| a.is_ipv6() == v6).collect();
             let quiet = actor.quiet.clone();
-            tokio::spawn(actor.run(rx));
+            tokio::spawn(actor.run(rx, incoming));
             nets.push(Net { v6, tx, nodes, quiet });
         }
         if nets.is_empty() {
@@ -262,7 +261,8 @@ struct Pending {
 }
 
 struct Actor {
-    sock: UdpSocket,
+    /// Shared with µTP; whoever reads it passes the DHT's datagrams on.
+    sock: Arc<UdpSocket>,
     /// Which network this is: every address in it is of this family.
     v6: bool,
     quiet: Arc<std::sync::atomic::AtomicBool>,
@@ -287,7 +287,7 @@ fn dict(pairs: Vec<(&[u8], Value)>) -> Value {
 }
 
 impl Actor {
-    fn new(sock: UdpSocket, v6: bool, node_count: Arc<AtomicUsize>, state_path: Option<PathBuf>) -> Self {
+    fn new(sock: Arc<UdpSocket>, v6: bool, node_count: Arc<AtomicUsize>, state_path: Option<PathBuf>) -> Self {
         let mut actor = Actor {
             sock,
             v6,
@@ -337,8 +337,7 @@ impl Actor {
         }
     }
 
-    async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Cmd>) {
-        let mut buf = vec![0u8; 4096];
+    async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Cmd>, mut incoming: Incoming) {
         let mut tick = interval(Duration::from_millis(500));
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let start = Instant::now();
@@ -346,12 +345,10 @@ impl Actor {
         self.find_node(self.id);
         loop {
             tokio::select! {
-                r = self.sock.recv_from(&mut buf) => {
-                    // Windows reports ICMP port-unreachable as a recv error; ignore.
-                    if let Ok((n, addr)) = r {
-                        if usable(&addr) && addr.is_ipv6() == self.v6 {
-                            self.on_packet(&buf[..n], addr);
-                        }
+                packet = incoming.recv() => {
+                    let Some((data, addr)) = packet else { return };
+                    if usable(&addr) && addr.is_ipv6() == self.v6 {
+                        self.on_packet(&data, addr);
                     }
                 }
                 cmd = rx.recv() => match cmd {

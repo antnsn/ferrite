@@ -45,6 +45,7 @@ pub(crate) struct Ctx {
     pub live: crate::settings::Live,
     pub state_dir: Option<PathBuf>,
     pub dht: Option<crate::dht::Dht>,
+    pub utp: Option<crate::utp::Utp>,
     pub port_forward: Mutex<crate::upnp::PortForward>,
 }
 

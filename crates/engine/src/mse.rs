@@ -16,19 +16,19 @@
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use num_bigint::BigUint;
 use sha1::{Digest, Sha1};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
-use tokio::net::TcpStream;
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::time::timeout;
 
 use crate::metainfo::InfoHash;
 use crate::settings::Encryption;
 use crate::torrent::Ctx;
+use crate::transport::{Io, IoRead, IoWrite, Transport};
 use crate::wire::{HANDSHAKE_LEN, Handshake};
 
 /// The 768-bit prime every client uses; the generator is 2.
@@ -136,7 +136,7 @@ impl KeyExchange {
 
 /// Read until the last bytes read equal `marker`, giving up after
 /// `limit` bytes.
-async fn sync(stream: &mut TcpStream, marker: &[u8], limit: usize) -> io::Result<()> {
+async fn sync(stream: &mut Io, marker: &[u8], limit: usize) -> io::Result<()> {
     let mut window = vec![0u8; marker.len()];
     stream.read_exact(&mut window).await?;
     let mut read = marker.len();
@@ -153,7 +153,7 @@ async fn sync(stream: &mut TcpStream, marker: &[u8], limit: usize) -> io::Result
 
 /// A peer connection after the handshakes: plain or RC4 in each direction.
 pub(crate) struct Secured {
-    stream: TcpStream,
+    stream: Io,
     enc: Option<Rc4>,
     dec: Option<Rc4>,
     /// Already decrypted bytes that arrived with the encryption handshake.
@@ -191,7 +191,7 @@ impl AsyncRead for Secured {
 }
 
 impl Secured {
-    fn plain(stream: TcpStream) -> Secured {
+    fn plain(stream: Io) -> Secured {
         Secured { stream, enc: None, dec: None, early: Vec::new(), early_pos: 0 }
     }
 
@@ -214,14 +214,13 @@ impl Secured {
     }
 
     pub fn split(self) -> (SecuredRead, SecuredWrite) {
-        let _ = self.stream.set_nodelay(true);
-        let (rd, wr) = self.stream.into_split();
+        let (rd, wr) = self.stream.split();
         (SecuredRead { rd, dec: self.dec, early: self.early, early_pos: self.early_pos }, SecuredWrite { wr, enc: self.enc })
     }
 }
 
 pub(crate) struct SecuredRead {
-    rd: OwnedReadHalf,
+    rd: IoRead,
     dec: Option<Rc4>,
     early: Vec<u8>,
     early_pos: usize,
@@ -235,7 +234,7 @@ impl AsyncRead for SecuredRead {
 }
 
 pub(crate) struct SecuredWrite {
-    wr: OwnedWriteHalf,
+    wr: IoWrite,
     enc: Option<Rc4>,
 }
 
@@ -252,7 +251,7 @@ impl SecuredWrite {
 /// Start the encryption handshake on a fresh connection. `first` is sent
 /// along as the initial payload (the BitTorrent handshake), which saves a
 /// round trip. With `rc4_only` the plain alternative is not offered.
-async fn initiate(mut stream: TcpStream, info_hash: &InfoHash, first: &[u8], rc4_only: bool) -> io::Result<Secured> {
+async fn initiate(mut stream: Io, info_hash: &InfoHash, first: &[u8], rc4_only: bool) -> io::Result<Secured> {
     let dh = KeyExchange::new();
     let mut hello = dh.public.to_vec();
     hello.extend_from_slice(&random_pad());
@@ -305,7 +304,7 @@ async fn initiate(mut stream: TcpStream, info_hash: &InfoHash, first: &[u8], rc4
 /// read already. `hashes` are the torrents the peer may be asking for; the
 /// one it means is returned. Plain payload is chosen when the peer offers
 /// it, unless `rc4_only`.
-async fn respond(mut stream: TcpStream, start: &[u8], hashes: &[InfoHash], rc4_only: bool) -> io::Result<(Secured, InfoHash)> {
+async fn respond(mut stream: Io, start: &[u8], hashes: &[InfoHash], rc4_only: bool) -> io::Result<(Secured, InfoHash)> {
     let mut theirs = [0u8; KEY_LEN];
     theirs[..start.len()].copy_from_slice(start);
     stream.read_exact(&mut theirs[start.len()..]).await?;
@@ -362,13 +361,56 @@ async fn respond(mut stream: TcpStream, start: &[u8], hashes: &[InfoHash], rc4_o
 }
 
 /// Connect to a peer and exchange BitTorrent handshakes, encrypted or not
-/// as the settings say. `limit` bounds each attempt.
+/// as the settings say, over TCP or µTP. `limit` bounds each attempt.
 pub(crate) async fn connect(ctx: &Ctx, addr: SocketAddr, info_hash: &InfoHash, limit: Duration) -> io::Result<(Secured, Handshake)> {
+    // A proxy carries TCP only.
+    let utp = ctx.utp.as_ref().filter(|_| !ctx.live.proxies_peers());
+    let order: &[bool] = match (ctx.live.transport(), utp) {
+        (Transport::Tcp, _) | (_, None) => &[false],
+        (Transport::Utp, _) => &[true],
+        // Peers that TCP does not get to, or that take µTP only, are
+        // tried again that way.
+        (Transport::Both, _) => &[false, true],
+    };
+    let mut last = io::Error::from(io::ErrorKind::NotConnected);
+    for &over_utp in order {
+        let reached = AtomicBool::new(false);
+        let dial = Dial { ctx, utp: utp.filter(|_| over_utp), addr, reached: &reached };
+        match connect_over(ctx, &dial, info_hash, limit).await {
+            Ok(done) => return Ok(done),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+/// How to reach a peer, and whether that has worked.
+struct Dial<'a> {
+    ctx: &'a Ctx,
+    /// Set for µTP; TCP otherwise.
+    utp: Option<&'a crate::utp::Utp>,
+    addr: SocketAddr,
+    reached: &'a AtomicBool,
+}
+
+impl Dial<'_> {
+    async fn open(&self) -> io::Result<Io> {
+        let stream = match self.utp {
+            Some(utp) => Io::Utp(utp.connect(self.addr).await?),
+            None => Io::Tcp(self.ctx.live.dial(self.addr).await?),
+        };
+        self.reached.store(true, Ordering::Relaxed);
+        Ok(stream)
+    }
+}
+
+async fn connect_over(ctx: &Ctx, dial: &Dial<'_>, info_hash: &InfoHash, limit: Duration) -> io::Result<(Secured, Handshake)> {
+    let reached = dial.reached;
     let ours = Handshake::encode(info_hash, &ctx.peer_id);
     let policy = ctx.live.encryption();
     if policy != Encryption::Disable {
         let encrypted = timeout(limit, async {
-            let stream = ctx.live.dial(addr).await?;
+            let stream = dial.open().await?;
             let mut conn = initiate(stream, info_hash, &ours, policy == Encryption::Require).await?;
             let theirs = Handshake::read(&mut conn).await?;
             Ok::<_, io::Error>((conn, theirs))
@@ -376,13 +418,16 @@ pub(crate) async fn connect(ctx: &Ctx, addr: SocketAddr, info_hash: &InfoHash, l
         .await;
         match encrypted {
             Ok(Ok(done)) => return Ok(done),
+            // Nobody there: asking again in the clear would only take as long.
+            Ok(Err(e)) if !reached.load(Ordering::Relaxed) => return Err(e),
+            Err(_) if !reached.load(Ordering::Relaxed) => return Err(io::ErrorKind::TimedOut.into()),
             _ if policy == Encryption::Require => return Err(bad("the peer does not support encryption")),
             // An old client, or a middlebox in the way: try it in the clear.
             _ => {}
         }
     }
     timeout(limit, async {
-        let mut conn = Secured::plain(ctx.live.dial(addr).await?);
+        let mut conn = Secured::plain(dial.open().await?);
         conn.send(&ours).await?;
         let theirs = Handshake::read(&mut conn).await?;
         Ok((conn, theirs))
@@ -394,7 +439,7 @@ pub(crate) async fn connect(ctx: &Ctx, addr: SocketAddr, info_hash: &InfoHash, l
 /// Take an incoming connection through to the peer's BitTorrent handshake,
 /// which is returned along with the connection. Our own handshake has not
 /// been sent yet. `hashes` lists the torrents peers may connect for.
-pub(crate) async fn accept(mut stream: TcpStream, policy: Encryption, hashes: &[InfoHash]) -> io::Result<(Secured, Handshake)> {
+pub(crate) async fn accept(mut stream: Io, policy: Encryption, hashes: &[InfoHash]) -> io::Result<(Secured, Handshake)> {
     let mut start = [0u8; 20];
     stream.read_exact(&mut start).await?;
     if &start == PLAIN_START {
@@ -467,11 +512,12 @@ mod tests {
         assert!(a.shared(&to_key(&(&p - 1u8))).is_err());
     }
 
-    async fn pair() -> (TcpStream, TcpStream) {
+    async fn pair() -> (Io, Io) {
+        use tokio::net::TcpStream;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (a, b) = tokio::join!(TcpStream::connect(addr), listener.accept());
-        (a.unwrap(), b.unwrap().0)
+        (Io::Tcp(a.unwrap()), Io::Tcp(b.unwrap().0))
     }
 
     #[tokio::test]

@@ -19,7 +19,9 @@ use crate::metainfo::{InfoHash, Metainfo};
 use crate::torrent::{self, Control, Ctx, Resume, Torrent};
 use crate::wire::Handshake;
 use crate::settings::{Live, Settings};
+use crate::transport::{Io, Transport};
 use crate::upnp::PortForward;
+use crate::utp::{Utp, UtpStream};
 use crate::{Error, hex, peer};
 
 #[derive(Debug, Clone)]
@@ -175,7 +177,8 @@ impl Session {
     /// persisted in `cfg.state_dir`.
     pub fn new(cfg: SessionConfig, rt: Handle) -> Result<Session, Error> {
         // Bind synchronously so the real port is known before any announce.
-        let (listener, udp) = bind_ports(cfg.listen_port, cfg.dht)?;
+        // The UDP port carries µTP as well as the DHT, so it is always wanted.
+        let (listener, udp) = bind_ports(cfg.listen_port, true)?;
         listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
         let udp_port = udp.as_ref().and_then(|s| s.local_addr().ok()).map(|a| a.port());
@@ -193,7 +196,21 @@ impl Session {
         // IPv6 is a bonus: without it everything works as before.
         let (listener6, udp6) = bind_v6(port, udp_port);
         let listens_v6 = listener6.is_some();
-        let dht = Dht::start(udp, udp6, cfg.dht_bootstrap.clone(), cfg.state_dir.clone());
+        let shared = |sock: Option<std::net::UdpSocket>| {
+            let sock = sock?;
+            sock.set_nonblocking(true).ok()?;
+            tokio::net::UdpSocket::from_std(sock).ok().map(Arc::new)
+        };
+        let (udp, udp6) = (shared(udp), shared(udp6));
+        let (utp, utp_accepted) = Utp::new(udp.clone(), udp6.clone());
+        // One reader per socket sorts what arrives between the two.
+        let read = |sock: Option<Arc<tokio::net::UdpSocket>>| {
+            let sock = sock?;
+            let (to_dht, for_dht) = tokio::sync::mpsc::channel(1024);
+            rt.spawn(udp_loop(sock.clone(), cfg.dht.then_some(to_dht), utp.clone()));
+            cfg.dht.then_some((sock, for_dht))
+        };
+        let dht = Dht::start(read(udp), read(udp6), cfg.dht_bootstrap.clone(), cfg.state_dir.clone());
 
         let ctx = Arc::new(Ctx {
             peer_id: new_peer_id(),
@@ -202,6 +219,7 @@ impl Session {
             live: Live::new(cfg.settings.clone()),
             state_dir: cfg.state_dir.clone(),
             dht,
+            utp: Some(utp),
             port_forward: Mutex::new(PortForward::Off),
         });
         let (stop, stopped) = tokio::sync::watch::channel(false);
@@ -209,6 +227,7 @@ impl Session {
             inner: Arc::new(Inner { cfg, ctx, rt: rt.clone(), torrents: Mutex::new(Vec::new()), stop, udp_port, listens_v6 }),
         };
         rt.spawn(accept_loop(session.inner.clone(), listener));
+        rt.spawn(utp_accept_loop(session.inner.clone(), utp_accepted));
         if let Some(listener6) = listener6 {
             rt.spawn(accept_loop(session.inner.clone(), listener6));
         }
@@ -754,10 +773,15 @@ impl Session {
 }
 
 impl Inner {
-    /// Silence the DHT while nothing may bypass the proxy.
+    /// Silence the DHT and µTP while nothing may bypass the proxy, and
+    /// µTP while the settings leave it out.
     fn quiet_dht(&self) {
+        let proxy_only = self.ctx.live.proxy_only();
         if let Some(dht) = &self.ctx.dht {
-            dht.set_quiet(self.ctx.live.proxy_only());
+            dht.set_quiet(proxy_only);
+        }
+        if let Some(utp) = &self.ctx.utp {
+            utp.set_accepting(!proxy_only && self.ctx.live.transport() != Transport::Tcp);
         }
     }
 
@@ -931,34 +955,66 @@ async fn accept_loop(inner: Arc<Inner>, listener: std::net::TcpListener) {
             tokio::time::sleep(Duration::from_millis(200)).await;
             continue;
         };
-        // Accepting would show peers our address, not the proxy's.
-        if inner.ctx.live.proxy_only() || inner.ctx.live.refuse(addr.ip()) {
-            continue;
+        if inner.ctx.live.transport() != Transport::Utp {
+            incoming(&inner, Io::Tcp(stream), addr);
         }
-        let inner = inner.clone();
-        tokio::spawn(async move {
-            let hashes: Vec<InfoHash> = inner.torrents.lock().unwrap().iter().map(|e| *e.hash()).collect();
-            let policy = inner.ctx.live.encryption();
-            let Ok(Ok((mut stream, hs))) = timeout(Duration::from_secs(10), crate::mse::accept(stream, policy, &hashes)).await else {
-                return;
-            };
-            let Some(t) = inner.find_torrent(&hs.info_hash) else { return };
-            if hs.peer_id == inner.ctx.peer_id || *t.control.borrow() != Control::Run {
-                return;
-            }
-            {
-                let st = t.state.lock().unwrap();
-                if st.checking || !inner.ctx.live.has_room(st.peers.len()) {
-                    return;
+    }
+}
+
+async fn utp_accept_loop(inner: Arc<Inner>, mut accepted: tokio::sync::mpsc::Receiver<(UtpStream, SocketAddr)>) {
+    while let Some((stream, addr)) = accepted.recv().await {
+        incoming(&inner, Io::Utp(stream), addr);
+    }
+}
+
+/// Read a UDP socket that the DHT and µTP share: bencoded dictionaries are
+/// the DHT's, the rest is µTP's.
+async fn udp_loop(sock: Arc<tokio::net::UdpSocket>, dht: Option<tokio::sync::mpsc::Sender<(Vec<u8>, SocketAddr)>>, utp: Utp) {
+    let mut buf = vec![0u8; 4096];
+    loop {
+        match sock.recv_from(&mut buf).await {
+            Ok((n, addr)) if buf[..n].first() == Some(&b'd') => {
+                if let Some(dht) = &dht {
+                    // A full queue drops the datagram, as UDP may anyway.
+                    let _ = dht.try_send((buf[..n].to_vec(), addr));
                 }
             }
-            let reply = Handshake::encode(&t.meta.info_hash, &inner.ctx.peer_id);
-            if stream.send(&reply).await.is_err() {
+            Ok((n, addr)) => utp.on_packet(&sock, &buf[..n], addr),
+            // Windows reports ICMP port-unreachable as a receive error.
+            Err(_) => tokio::time::sleep(Duration::from_millis(1)).await,
+        }
+    }
+}
+
+/// A peer has connected to us.
+fn incoming(inner: &Arc<Inner>, stream: Io, addr: SocketAddr) {
+    // Accepting would show peers our address, not the proxy's.
+    if inner.ctx.live.proxy_only() || inner.ctx.live.refuse(addr.ip()) {
+        return;
+    }
+    let inner = inner.clone();
+    tokio::spawn(async move {
+        let hashes: Vec<InfoHash> = inner.torrents.lock().unwrap().iter().map(|e| *e.hash()).collect();
+        let policy = inner.ctx.live.encryption();
+        let Ok(Ok((mut stream, hs))) = timeout(Duration::from_secs(10), crate::mse::accept(stream, policy, &hashes)).await else {
+            return;
+        };
+        let Some(t) = inner.find_torrent(&hs.info_hash) else { return };
+        if hs.peer_id == inner.ctx.peer_id || *t.control.borrow() != Control::Run {
+            return;
+        }
+        {
+            let st = t.state.lock().unwrap();
+            if st.checking || !inner.ctx.live.has_room(st.peers.len()) {
                 return;
             }
-            peer::run_peer(t, inner.ctx.clone(), stream, addr, &hs, false).await;
-        });
-    }
+        }
+        let reply = Handshake::encode(&t.meta.info_hash, &inner.ctx.peer_id);
+        if stream.send(&reply).await.is_err() {
+            return;
+        }
+        peer::run_peer(t, inner.ctx.clone(), stream, addr, &hs, false).await;
+    });
 }
 
 /// IPv6 companions to the IPv4 sockets, on the same port numbers: a peer

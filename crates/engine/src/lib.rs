@@ -16,6 +16,8 @@ pub mod settings;
 pub mod storage;
 mod torrent;
 pub mod upnp;
+mod transport;
+mod utp;
 pub mod tracker;
 pub mod wire;
 
@@ -25,6 +27,7 @@ pub use magnet::Magnet;
 pub use session::{AddOptions, QueueMove, Session, SessionConfig, TorrentFile, TorrentState, TorrentStatus};
 pub use proxy::{Proxy, ProxyKind};
 pub use settings::{Encryption, Settings};
+pub use transport::Transport;
 pub use upnp::PortForward;
 
 /// Size of a request block; the de-facto standard every client uses.

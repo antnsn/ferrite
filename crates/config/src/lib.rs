@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use ferrite_engine::{Encryption, ProxyKind, SessionConfig, Settings};
+use ferrite_engine::{Encryption, ProxyKind, SessionConfig, Settings, Transport};
 use serde::{Deserialize, Serialize};
 
 pub const FILE_NAME: &str = "config.toml";
@@ -157,6 +157,7 @@ pub struct BitTorrent {
     pub dht: bool,
     pub pex: bool,
     pub encryption: String,
+    pub transport: String,
     pub ratio_limit_enabled: bool,
     pub ratio_limit: f64,
     pub seed_time_limit_enabled: bool,
@@ -254,6 +255,7 @@ impl Default for BitTorrent {
             dht: true,
             pex: true,
             encryption: "allow".into(),
+            transport: "both".into(),
             ratio_limit_enabled: false,
             ratio_limit: 2.0,
             seed_time_limit_enabled: false,
@@ -408,6 +410,7 @@ pub const FIELDS: &[Field] = &[
     Field { key: "bittorrent.dht", label: "DHT", help: "Find peers without a tracker through the distributed hash table.", kind: Kind::Bool, restart: true, user_only: false },
     Field { key: "bittorrent.pex", label: "Peer exchange (PeX)", help: "Learn about more peers from the ones already connected.", kind: Kind::Bool, restart: false, user_only: false },
     Field { key: "bittorrent.encryption", label: "Protocol encryption", help: "Hide BitTorrent traffic from networks that throttle it. Allow: use it where the peer can. Require: only encrypted peers. Disable: never.", kind: Kind::Choice(&["allow", "require", "disable"]), restart: false, user_only: false },
+    Field { key: "bittorrent.transport", label: "Peer connection protocol", help: "µTP runs over UDP, reaches peers that TCP cannot, and slows down before it fills your connection. Both: TCP first, µTP for peers it does not reach.", kind: Kind::Choice(&["both", "tcp", "utp"]), restart: false, user_only: false },
     Field { key: "bittorrent.ratio_limit_enabled", label: "Stop seeding at ratio", help: "Pause a finished torrent once it has uploaded enough.", kind: Kind::Bool, restart: false, user_only: false },
     Field { key: "bittorrent.ratio_limit", label: "Share ratio limit", help: "Uploaded divided by the torrent's size.", kind: Kind::Float { min: 0.0, max: 9999.0 }, restart: false, user_only: false },
     Field { key: "bittorrent.seed_time_limit_enabled", label: "Stop seeding after a time", help: "Pause a finished torrent once it has seeded this long.", kind: Kind::Bool, restart: false, user_only: false },
@@ -650,6 +653,11 @@ impl Config {
                 "disable" => Encryption::Disable,
                 _ => Encryption::Allow,
             },
+            transport: match self.bittorrent.transport.as_str() {
+                "tcp" => Transport::Tcp,
+                "utp" => Transport::Utp,
+                _ => Transport::Both,
+            },
             proxy: self.proxy.engine(),
             proxy_peers: self.proxy.peers,
             proxy_only: self.proxy.only,
@@ -787,6 +795,17 @@ mod tests {
         assert_eq!(cfg.settings().upload_limit, 256 * 1024);
         assert_eq!(cfg.settings().ratio_limit, None);
         assert!(Config::parse("[speed\n").is_err());
+    }
+
+    #[test]
+    fn transport_setting() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.settings().transport, Transport::Both);
+        cfg.set("bittorrent.transport", "utp").unwrap();
+        assert_eq!(cfg.settings().transport, Transport::Utp);
+        cfg.set("bittorrent.transport", "tcp").unwrap();
+        assert_eq!(cfg.settings().transport, Transport::Tcp);
+        assert!(cfg.set("bittorrent.transport", "carrier pigeon").is_err());
     }
 
     #[test]

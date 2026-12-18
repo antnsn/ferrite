@@ -249,6 +249,8 @@ fn preferences(ctrl: &Controller) -> Value {
         "max_active_torrents": cfg.bittorrent.max_active_torrents,
         // 0 = allow, 1 = require, 2 = disable.
         "encryption": match cfg.bittorrent.encryption.as_str() { "require" => 1, "disable" => 2, _ => 0 },
+        // 0 = TCP and µTP, 1 = TCP, 2 = µTP.
+        "bittorrent_protocol": match cfg.bittorrent.transport.as_str() { "tcp" => 1, "utp" => 2, _ => 0 },
         "dht": cfg.bittorrent.dht,
         "pex": cfg.bittorrent.pex,
         "listen_port": ctrl.session.listen_port(),
