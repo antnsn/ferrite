@@ -1687,6 +1687,15 @@ mod tests {
     }
 
     #[test]
+    fn a_paused_magnet_without_metadata_is_not_completed() {
+        let mut t = torrent(1, TorrentState::Paused, 0);
+        (t.total_size, t.completed) = (0, 0);
+        assert_eq!(crate::format_state(&t), "Paused");
+        (t.total_size, t.completed) = (1000, 1000);
+        assert_eq!(crate::format_state(&t), "Completed");
+    }
+
+    #[test]
     fn filter_sort_and_scene() {
         let mut v = view();
         let none = Modifiers::default();
