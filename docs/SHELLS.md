@@ -82,6 +82,11 @@ All coordinates are **logical pixels** (physical divided by the scale).
 | Navigation keys, Enter, Escape, Backspace, Tab, select-all | `view.key(Key::…, mods)` → `Action` |
 | Typed text | `view.text_input(&str)`, only while `view.wants_text()` |
 
+Typed text is what the platform's text input makes of the keys, not what a
+key event says: with a dead key one character takes two presses, and on
+many keyboard layouts `~`, `^` and the accents are typed that way. That is
+`WM_CHAR` on Windows and `insertText:` on macOS.
+
 The shell also owns the shortcuts that are not `Key`s: Delete → `Command::Remove`,
 open-file (Ctrl/Cmd+O) → `Command::AddTorrent`, paste (Ctrl/Cmd+V, when
 `!view.wants_text()`) → `Command::AddMagnet`, find (Ctrl/Cmd+F) →
@@ -231,6 +236,13 @@ terms. Where it differs from Windows:
 - Shortcuts are items of the menu bar (Ferrite / File / Edit / Torrent /
   Window), not key handling: Cmd+O, Cmd+V, Cmd+A, Cmd+F and Cmd+, arrive as
   actions.
+- Text for a field comes through `NSTextInputClient`: `keyDown:` hands the
+  key to the view's input context first and goes on with it only if it
+  comes back as a command (Return, an arrow, Escape). The view draws its
+  own fields and does not say where the caret is, so a composition is not
+  shown while it lasts, a held key repeats instead of offering accents
+  (`ApplePressAndHoldEnabled` is registered as off), and an input method
+  gets the corner of the window for its candidates.
 - Torrent in the menu bar is the context menu of the list again, built from
   the same table, because that is where a Mac user looks for a command. Its
   items are disabled without a selection and while something covers the

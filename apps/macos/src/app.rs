@@ -145,6 +145,7 @@ pub fn run() {
     // A bare binary is not an app to macOS until it says so: without this
     // it has no Dock icon and no menu bar. A bundle says it in Info.plist.
     ns_app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    native::repeat_held_keys();
 
     let rt = match ferrite_engine::runtime() {
         Ok(rt) => rt,

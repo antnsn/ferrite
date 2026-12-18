@@ -1,18 +1,22 @@
 //! The AppKit classes of the shell: the window, the view the GPU surface
 //! lives in, and the delegate that receives application, window and menu
-//! events. They hold no state of their own; every method hands over to
-//! `app.rs`.
+//! events. They hold no state of their own, but for what the text input
+//! system says about a key; every method hands over to `app.rs`.
+
+use std::cell::Cell;
 
 use ferrite_ui::view::{Command, Key, Modifiers, MouseButton};
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
-use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationDelegate, NSBackingStoreType, NSDragOperation, NSDraggingDestination, NSDraggingInfo,
     NSEvent, NSEventModifierFlags, NSMenu, NSMenuDelegate, NSMenuItem, NSMenuItemValidation, NSPasteboardTypeFileURL, NSResponder,
-    NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSTextInputClient, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
-use objc2_foundation::{NSArray, NSNotification, NSPoint, NSRect, NSSize, NSTimer, NSURL};
+use objc2_foundation::{
+    NSArray, NSAttributedString, NSNotFound, NSNotification, NSPoint, NSRange, NSRect, NSSize, NSString, NSTimer, NSURL,
+};
 
 use crate::menu::{self, Choice};
 use crate::{app, native};
@@ -49,11 +53,40 @@ fn printable(text: &str) -> String {
     text.chars().filter(|c| !c.is_control() && !('\u{F700}'..='\u{F8FF}').contains(c)).collect()
 }
 
+/// The text input system hands text over as an `NSString` or as an
+/// `NSAttributedString`.
+fn plain(text: &AnyObject) -> String {
+    if let Some(text) = text.downcast_ref::<NSAttributedString>() {
+        text.string().to_string()
+    } else {
+        text.downcast_ref::<NSString>().map(|text| text.to_string()).unwrap_or_default()
+    }
+}
+
+/// "No range", in the text input system's terms.
+fn no_range() -> NSRange {
+    NSRange::new(NSNotFound as usize, 0)
+}
+
+/// What the text input system did with the key it was handed.
+#[derive(Default)]
+pub struct TextInput {
+    /// It took the key as text: typed it, or keeps it to compose with the
+    /// next one.
+    text: Cell<bool>,
+    /// It gave the key back as a command: a key for the view after all.
+    command: Cell<bool>,
+    /// How much text is being composed, in UTF-16 units: a dead key that
+    /// waits for its letter, or what an input method has so far.
+    composing: Cell<usize>,
+}
+
 define_class!(
     // SAFETY: `NSView` may be subclassed, and `ContentView` has no `Drop`.
     #[unsafe(super(NSView, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
     #[name = "FerriteContentView"]
+    #[ivars = TextInput]
     pub struct ContentView;
 
     impl ContentView {
@@ -157,6 +190,26 @@ define_class!(
         fn key_down(&self, event: &NSEvent) {
             let flags = event.modifierFlags();
             let command = flags.contains(NSEventModifierFlags::Command);
+            let (covered, typing) = app::input_state();
+            // In a text field the text input system has the key first. It
+            // knows the dead keys of the keyboard layout (on many layouts
+            // `~`, `^` and the accents are typed with one), the accent popup
+            // and the input methods, and answers through `NSTextInputClient`
+            // below, before `handleEvent` returns.
+            let mut text = typing && !command && !flags.contains(NSEventModifierFlags::Control);
+            if text {
+                let said = self.ivars();
+                said.text.set(false);
+                said.command.set(false);
+                let taken = self.inputContext().is_some_and(|context| context.handleEvent(event));
+                if said.command.get() {
+                    text = false;
+                } else if said.text.get() || taken {
+                    return;
+                }
+                // Otherwise it was not listening, and the characters of the
+                // event itself are what there is.
+            }
             let code = event.keyCode();
             let mut mods = modifiers(event);
             let key = match code {
@@ -178,14 +231,13 @@ define_class!(
                 key_code::TAB => Some(Key::Tab),
                 _ => None,
             };
-            let (covered, typing) = app::input_state();
             // The Delete key is Backspace in a text field; in the list it
             // removes, as its forward twin does.
             if matches!(code, key_code::DELETE | key_code::FORWARD_DELETE) && !covered && !typing {
                 app::command(Command::Remove);
             } else if let Some(key) = key {
                 app::act(|view| view.key(key, mods));
-            } else if typing && !command && !flags.contains(NSEventModifierFlags::Control) {
+            } else if text {
                 let text = printable(&event.characters().map(|s| s.to_string()).unwrap_or_default());
                 if !text.is_empty() {
                     app::input(|view| view.text_input(&text));
@@ -218,6 +270,86 @@ define_class!(
 
     unsafe impl NSObjectProtocol for ContentView {}
 
+    // What the text input system tells the view about a key: see `keyDown:`.
+    // The view draws its own text fields and shows no composition, so there
+    // is no text here to ask about, only text to take.
+    unsafe impl NSTextInputClient for ContentView {
+        /// Typed text, composed if a dead key or an input method had a part
+        /// in it. The emoji picker and dictation type through here too.
+        #[unsafe(method(insertText:replacementRange:))]
+        fn insert_text(&self, string: &AnyObject, _replacement: NSRange) {
+            let said = self.ivars();
+            said.text.set(true);
+            said.composing.set(0);
+            let text = printable(&plain(string));
+            if !text.is_empty() && app::input_state().1 {
+                app::input(|view| view.text_input(&text));
+            }
+        }
+
+        /// Not text: Return, an arrow, Escape. `keyDown:` goes on with it.
+        #[unsafe(method(doCommandBySelector:))]
+        fn do_command_by_selector(&self, _selector: Sel) {
+            self.ivars().command.set(true);
+        }
+
+        /// Text that is not final yet, such as a dead key.
+        #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
+        fn set_marked_text(&self, string: &AnyObject, _selected: NSRange, _replacement: NSRange) {
+            let said = self.ivars();
+            said.text.set(true);
+            said.composing.set(plain(string).encode_utf16().count());
+        }
+
+        #[unsafe(method(unmarkText))]
+        fn unmark_text(&self) {
+            self.ivars().composing.set(0);
+        }
+
+        #[unsafe(method(hasMarkedText))]
+        fn has_marked_text(&self) -> bool {
+            self.ivars().composing.get() > 0
+        }
+
+        #[unsafe(method(markedRange))]
+        fn marked_range(&self) -> NSRange {
+            match self.ivars().composing.get() {
+                0 => no_range(),
+                length => NSRange::new(0, length),
+            }
+        }
+
+        #[unsafe(method(selectedRange))]
+        fn selected_range(&self) -> NSRange {
+            no_range()
+        }
+
+        #[unsafe(method_id(attributedSubstringForProposedRange:actualRange:))]
+        fn attributed_substring(&self, _range: NSRange, _actual: *mut NSRange) -> Option<Retained<NSAttributedString>> {
+            None
+        }
+
+        #[unsafe(method_id(validAttributesForMarkedText))]
+        fn valid_attributes_for_marked_text(&self) -> Retained<NSArray<NSString>> {
+            NSArray::new()
+        }
+
+        /// Where the accent popup and an input method's candidates go, on
+        /// the screen. The view does not say where its caret is, so they
+        /// get the bottom left corner of the window.
+        #[unsafe(method(firstRectForCharacterRange:actualRange:))]
+        fn first_rect_for_character_range(&self, _range: NSRange, _actual: *mut NSRange) -> NSRect {
+            let corner = NSRect::new(NSPoint::new(0.0, self.bounds().size.height), NSSize::new(0.0, 0.0));
+            let in_window = self.convertRect_toView(corner, None);
+            self.window().map_or(in_window, |window| window.convertRectToScreen(in_window))
+        }
+
+        #[unsafe(method(characterIndexForPoint:))]
+        fn character_index_for_point(&self, _point: NSPoint) -> usize {
+            0
+        }
+    }
+
     // Files dropped on the window.
     unsafe impl NSDraggingDestination for ContentView {
         #[unsafe(method(draggingEntered:))]
@@ -239,7 +371,7 @@ define_class!(
 
 impl ContentView {
     pub fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(());
+        let this = Self::alloc(mtm).set_ivars(TextInput::default());
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         // AppKit reports pointer movement only inside a tracking area.
         // `InVisibleRect` keeps this one the size of the view.
@@ -262,6 +394,12 @@ impl ContentView {
     }
 
     fn press(&self, event: &NSEvent, button: MouseButton) {
+        // A click ends a composition: the dead key is forgotten.
+        if self.ivars().composing.replace(0) > 0 {
+            if let Some(context) = self.inputContext() {
+                context.discardMarkedText();
+            }
+        }
         let (x, y) = self.point(event);
         let mods = modifiers(event);
         let double = button == MouseButton::Left && event.clickCount() % 2 == 0;

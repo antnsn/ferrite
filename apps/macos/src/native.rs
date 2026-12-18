@@ -7,13 +7,14 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
 use objc2::{ClassType, MainThreadMarker};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
     NSApplication, NSButton, NSControlStateValueOn, NSModalResponseOK, NSOpenPanel, NSPasteboard,
     NSPasteboardTypeString, NSWorkspace,
 };
-use objc2_foundation::{NSArray, NSString, NSURL};
+use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString, NSURL, NSUserDefaults};
 use objc2_uniform_type_identifiers::UTType;
 
 /// The bundle identifier (`Info.plist`), and the label of the login item.
@@ -26,6 +27,19 @@ pub fn mtm() -> MainThreadMarker {
 
 pub fn ns(s: &str) -> Retained<NSString> {
     NSString::from_str(s)
+}
+
+/// A key held down in a text field repeats, as on the other platforms. To
+/// a view that takes text AppKit would otherwise show the accent popup,
+/// which belongs at the caret, and the view does not say where that is.
+/// This registers a default and writes nothing: what the user has set for
+/// the app still wins.
+pub fn repeat_held_keys() {
+    let key = ns("ApplePressAndHoldEnabled");
+    let off = NSNumber::new_bool(false);
+    let off: &AnyObject = &off;
+    let defaults = NSDictionary::from_slices(&[&*key], &[off]);
+    unsafe { NSUserDefaults::standardUserDefaults().registerDefaults(&defaults) };
 }
 
 fn path_of(url: &NSURL) -> Option<String> {
