@@ -54,6 +54,13 @@ mod icon {
 /// How long a notification stays, in [`View::tick`]s.
 const TOAST_TICKS: u8 = 9;
 
+/// What an empty list says. The one place the view names a shortcut, and
+/// so the one place it says Command where a Mac has it for Control.
+#[cfg(target_os = "macos")]
+const NO_TORRENTS_HINT: &str = "Drop a .torrent file here, or press \u{2318}V to paste a magnet link";
+#[cfg(not(target_os = "macos"))]
+const NO_TORRENTS_HINT: &str = "Drop a .torrent file here, or press Ctrl+V to paste a magnet link";
+
 #[derive(Clone, Debug)]
 pub struct Theme {
     pub dark: bool,
@@ -1363,7 +1370,7 @@ impl View {
         let cols = self.columns();
         if self.order.is_empty() {
             let (title, hint) = if self.data.is_empty() {
-                ("No torrents yet", "Drop a .torrent file here, or press Ctrl+V to paste a magnet link")
+                ("No torrents yet", NO_TORRENTS_HINT)
             } else if !self.search.trim().is_empty() {
                 ("Nothing found", "No torrent's name contains what you searched for")
             } else {
