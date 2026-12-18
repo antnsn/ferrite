@@ -24,7 +24,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{msg_send, sel};
 use objc2_app_kit::{
-    NSAppearanceCustomization, NSApplication, NSApplicationActivationPolicy, NSColor, NSScreen,
+    NSAppearanceCustomization, NSApplication, NSApplicationActivationPolicy, NSColor, NSMenu, NSScreen,
     NSSquareStatusItemLength, NSStatusBar, NSStatusItem, NSWindow, NSWindowOcclusionState,
 };
 use objc2_foundation::{
@@ -271,7 +271,7 @@ pub fn run() {
     let target: &AnyObject = delegate.as_ref();
     ns_app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-    menu::install(&ns_app, mtm);
+    menu::install(&ns_app, ProtocolObject::from_ref(&*delegate), mtm);
     unsafe {
         NSDistributedNotificationCenter::defaultCenter().addObserver_selector_name_object(
             target,
@@ -969,16 +969,33 @@ pub fn command(cmd: Command) {
 /// back through the delegate's `torrentCommand:` or `torrentCategory:`.
 fn context_menu(x: f32, y: f32) {
     let Some((view, delegate)) = shell(|s| (s.view.clone(), s.delegate.clone())) else { return };
-    // The categories there are, with the selection's own one ticked.
-    let (categories, current) = with_app(|app| {
+    let (categories, current) = categories_of_selection();
+    let menu = menu::torrent_menu(delegate.as_ref(), &categories, current.as_deref(), native::mtm());
+    menu.popUpMenuPositioningItem_atLocation_inView(None, NSPoint::new(x as f64, y as f64), Some(&view));
+}
+
+/// The categories there are, and the one the selection is in, if all of it
+/// is in the same one.
+fn categories_of_selection() -> (Vec<String>, Option<String>) {
+    with_app(|app| {
         let picked = app.view.selected();
         let first = picked.first().map(|h| app.ctrl.category_of(h));
         let same = picked.iter().all(|h| Some(app.ctrl.category_of(h)) == first);
         (app.ctrl.categories().into_keys().collect::<Vec<_>>(), first.filter(|_| same))
     })
-    .unwrap_or_default();
-    let menu = menu::torrent_menu(delegate.as_ref(), &categories, current.as_deref(), native::mtm());
-    menu.popUpMenuPositioningItem_atLocation_inView(None, NSPoint::new(x as f64, y as f64), Some(&view));
+    .unwrap_or_default()
+}
+
+/// Torrent > Category in the menu bar is about to open: list the categories
+/// there are now, with the selection's own one ticked.
+pub fn fill_category_menu(menu: &NSMenu) {
+    let (categories, current) = categories_of_selection();
+    menu::fill_categories(menu, None, &categories, current.as_deref());
+}
+
+/// Whether there is a torrent for a menu item to act on.
+pub fn has_selection() -> bool {
+    with_app(|app| !app.view.selected().is_empty()) == Some(true)
 }
 
 /// The context menu's "Details…".

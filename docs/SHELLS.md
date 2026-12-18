@@ -228,8 +228,13 @@ terms. Where it differs from Windows:
 - Panels, alerts and menus run an event loop of their own, so AppKit calls
   back into the shell while it is in the middle of something. The app state
   is in a `RefCell` that is never held across a call into AppKit (`with_app`).
-- Shortcuts are items of the menu bar (Ferrite / File / Edit / Window), not
-  key handling: Cmd+O, Cmd+V, Cmd+A, Cmd+F and Cmd+, arrive as actions.
+- Shortcuts are items of the menu bar (Ferrite / File / Edit / Torrent /
+  Window), not key handling: Cmd+O, Cmd+V, Cmd+A, Cmd+F and Cmd+, arrive as
+  actions.
+- Torrent in the menu bar is the context menu of the list again, built from
+  the same table, because that is where a Mac user looks for a command. Its
+  items are disabled without a selection and while something covers the
+  list, and Category is filled each time it opens (`menuNeedsUpdate:`).
 - To AppKit a window hidden behind the menu-bar icon is a closed one. The
   shell therefore quits from `windowWillClose:` and not through
   `applicationShouldTerminateAfterLastWindowClosed:`.

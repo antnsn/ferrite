@@ -9,7 +9,7 @@ use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationDelegate, NSBackingStoreType, NSDragOperation, NSDraggingDestination, NSDraggingInfo,
-    NSEvent, NSEventModifierFlags, NSMenuItem, NSMenuItemValidation, NSPasteboardTypeFileURL, NSResponder,
+    NSEvent, NSEventModifierFlags, NSMenu, NSMenuDelegate, NSMenuItem, NSMenuItemValidation, NSPasteboardTypeFileURL, NSResponder,
     NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{NSArray, NSNotification, NSPoint, NSRect, NSSize, NSTimer, NSURL};
@@ -462,13 +462,29 @@ define_class!(
 
     unsafe impl NSMenuItemValidation for Delegate {
         /// Adding and searching are not offered while the settings, a panel
-        /// or a dialog cover the list, as the toolbar is not there then either.
+        /// or a dialog cover the list, as the toolbar is not there then
+        /// either. What acts on torrents also wants one selected: disabled,
+        /// not hidden.
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
-            let of_the_list = item.action().is_some_and(|action| {
-                action == sel!(openTorrent:) || action == sel!(addMagnet:) || action == sel!(findTorrent:)
-            });
-            !(of_the_list && app::input_state().0)
+            let action = item.action();
+            let is = |selector| action == Some(selector);
+            let covered = app::input_state().0;
+            if is(sel!(torrentCommand:)) || is(sel!(torrentCategory:)) {
+                !covered && app::has_selection()
+            } else if is(sel!(openTorrent:)) || is(sel!(addMagnet:)) || is(sel!(findTorrent:)) {
+                !covered
+            } else {
+                true
+            }
+        }
+    }
+
+    unsafe impl NSMenuDelegate for Delegate {
+        /// Torrent > Category in the menu bar is about to open.
+        #[unsafe(method(menuNeedsUpdate:))]
+        fn menu_needs_update(&self, menu: &NSMenu) {
+            app::fill_category_menu(menu);
         }
     }
 );

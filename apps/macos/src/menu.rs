@@ -5,9 +5,9 @@
 use ferrite_ui::APP_NAME;
 use ferrite_ui::view::Command;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, Sel};
+use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{MainThreadMarker, MainThreadOnly, sel};
-use objc2_app_kit::{NSApplication, NSControlStateValueOn, NSEventModifierFlags, NSMenu, NSMenuItem};
+use objc2_app_kit::{NSApplication, NSControlStateValueOn, NSEventModifierFlags, NSMenu, NSMenuDelegate, NSMenuItem};
 
 use crate::native::ns;
 
@@ -82,8 +82,9 @@ fn submenu(bar: &NSMenu, title: &str) -> Retained<NSMenu> {
 
 /// The menu bar. Its items have no target: each goes to whoever in the
 /// responder chain implements its action, which is the view for the Edit
-/// menu and the delegate or AppKit itself for the rest.
-pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
+/// menu and the delegate or AppKit itself for the rest. `categories` is
+/// asked to fill Torrent > Category each time it opens.
+pub fn install(app: &NSApplication, categories: &ProtocolObject<dyn NSMenuDelegate>, mtm: MainThreadMarker) {
     let bar = NSMenu::new(mtm);
 
     let ferrite = submenu(&bar, APP_NAME);
@@ -110,6 +111,12 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
     separator(&edit);
     item(&edit, "Find", sel!(findTorrent:), "f");
 
+    // What the context menu of the list has, where a Mac user looks first.
+    let torrent = submenu(&bar, "Torrent");
+    if let Some(submenu) = torrent_items(&torrent, None) {
+        submenu.setDelegate(Some(categories));
+    }
+
     let window = submenu(&bar, "Window");
     item(&window, "Minimize", sel!(performMiniaturize:), "m");
     item(&window, "Zoom", sel!(performZoom:), "");
@@ -120,36 +127,52 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
     app.setWindowsMenu(Some(&window));
 }
 
-/// The context menu of the torrent list; `target` receives `torrentCommand:`
-/// and `torrentCategory:`. `current` is the category of the selection, if
-/// all of it has the same one, and gets the tick.
-pub fn torrent_menu(target: &AnyObject, categories: &[String], current: Option<&str>, mtm: MainThreadMarker) -> Retained<NSMenu> {
-    let menu = NSMenu::new(mtm);
+/// The items of the torrent menu, which is the context menu of the list and
+/// Torrent in the menu bar. With a `target` they go to it, without one to
+/// whoever in the responder chain takes them. Returns the Category submenu,
+/// still empty.
+fn torrent_items(menu: &NSMenu, target: Option<&AnyObject>) -> Option<Retained<NSMenu>> {
+    let mut categories = None;
     for (tag, entry) in TORRENT_MENU.iter().enumerate() {
         match entry {
             Entry::Item(title, _) => {
-                let item = item(&menu, title, sel!(torrentCommand:), "");
+                let item = item(menu, title, sel!(torrentCommand:), "");
                 item.setTag(tag as isize);
-                unsafe { item.setTarget(Some(target)) };
+                unsafe { item.setTarget(target) };
             }
-            Entry::Category => {
-                let categories_menu = submenu(&menu, "Category");
-                // Tag 0 is "no category"; the others are named by their title.
-                let names = std::iter::once("").chain(categories.iter().map(String::as_str));
-                for (i, name) in names.enumerate() {
-                    let item = item(&categories_menu, if i == 0 { "None" } else { name }, sel!(torrentCategory:), "");
-                    item.setTag(i.min(1) as isize);
-                    unsafe { item.setTarget(Some(target)) };
-                    if current == Some(name) {
-                        item.setState(NSControlStateValueOn);
-                    }
-                    if i == 0 && !categories.is_empty() {
-                        separator(&categories_menu);
-                    }
-                }
-            }
-            Entry::Separator => separator(&menu),
+            Entry::Category => categories = Some(submenu(menu, "Category")),
+            Entry::Separator => separator(menu),
         }
+    }
+    categories
+}
+
+/// Fill a Category submenu: "None", then the categories there are. `current`
+/// is the category of the selection, if all of it has the same one, and
+/// gets the tick. The items send `torrentCategory:`.
+pub fn fill_categories(menu: &NSMenu, target: Option<&AnyObject>, categories: &[String], current: Option<&str>) {
+    menu.removeAllItems();
+    // Tag 0 is "no category"; the others are named by their title.
+    let names = std::iter::once("").chain(categories.iter().map(String::as_str));
+    for (i, name) in names.enumerate() {
+        let item = item(menu, if i == 0 { "None" } else { name }, sel!(torrentCategory:), "");
+        item.setTag(i.min(1) as isize);
+        unsafe { item.setTarget(target) };
+        if current == Some(name) {
+            item.setState(NSControlStateValueOn);
+        }
+        if i == 0 && !categories.is_empty() {
+            separator(menu);
+        }
+    }
+}
+
+/// The context menu of the torrent list; `target` receives `torrentCommand:`
+/// and `torrentCategory:`.
+pub fn torrent_menu(target: &AnyObject, categories: &[String], current: Option<&str>, mtm: MainThreadMarker) -> Retained<NSMenu> {
+    let menu = NSMenu::new(mtm);
+    if let Some(submenu) = torrent_items(&menu, Some(target)) {
+        fill_categories(&submenu, Some(target), categories, current);
     }
     menu
 }
