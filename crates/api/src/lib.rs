@@ -1459,7 +1459,15 @@ mod tests {
 
         publish(&[item("Show S01E03 1080p", "b.torrent"), item("Other thing", "d.torrent")]);
         assert_eq!(rpc("rss.refresh", json!({ "url": url })).await.unwrap(), json!({ "feeds": 1, "added": 1 }));
-        let all = c.session.torrents();
+        // A torrent added paused is still checked first, so wait for that.
+        let mut all = c.session.torrents();
+        for _ in 0..100 {
+            if all.len() == 1 && all[0].state != TorrentState::Checking {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            all = c.session.torrents();
+        }
         assert_eq!((all.len(), all[0].name.as_str(), all[0].state), (1, "b.bin", TorrentState::Paused));
         let t = call(&c, "torrents.list", &json!({})).unwrap();
         assert_eq!((&t[0]["category"], &t[0]["tags"]), (&json!("tv"), &json!(["auto", "rss"])));
