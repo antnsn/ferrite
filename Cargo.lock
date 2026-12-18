@@ -447,6 +447,7 @@ dependencies = [
  "png",
  "pollster",
  "raw-window-handle",
+ "serde_json",
  "wgpu",
 ]
 
@@ -456,6 +457,7 @@ version = "0.1.0"
 dependencies = [
  "ferrite-config",
  "ferrite-engine",
+ "serde_json",
 ]
 
 [[package]]
@@ -469,6 +471,7 @@ dependencies = [
  "ferrite-render",
  "ferrite-ui",
  "raw-window-handle",
+ "serde_json",
  "tokio",
  "windows-sys 0.59.0",
 ]

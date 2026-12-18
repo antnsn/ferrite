@@ -74,7 +74,7 @@ on macOS, the desktop's UI font on Linux). No bundled text fonts.
 | --- | --- | --- |
 | text | 13 px native, 14 px web | everything by default |
 | small | 12 px (12.5 px web) | captions, units, table headers, help text |
-| title | 15–17 px, semibold | dialog and page titles only |
+| title | 15–17 px native, 18 px web, semibold | dialog and page titles only; at least 1.25× the text size |
 
 Numbers that change or line up in columns use tabular figures. Sizes are
 binary (`MiB`, `GiB`) with three significant digits; rates add `/s`; an
@@ -108,15 +108,16 @@ in conversation and code review.
 
 | Component | Rules |
 | --- | --- |
-| Toolbar | Add (the only filled button), then actions on the selection, then search, then Labels / Settings. Actions that need a selection are disabled, not hidden. |
-| Filter chips | State filters with counts, always in the order All, Downloading, Seeding, Queued, Paused, Error. Category and tag filters sit to the right and only appear when there is something to filter by. |
+| Toolbar | Add (the only filled button), then actions on the selection, then search, then RSS / Labels / Settings. When the window is narrow the button labels go first, the icons stay. Actions that need a selection are disabled, not hidden. |
+| Filter chips | State filters with counts, always in the order All, Downloading, Seeding, Queued, Paused, Error. Category and tag filters sit to the right and only appear when there is something to filter by. On the desktop the same filters are a sidebar: status, then categories, then tags, each with its count; the category and tag sections only appear when there is something to filter by, and clicking the active one again shows everything. |
 | Torrent table | Sortable columns; the name column takes the spare width and ellipsizes; numeric columns are right-aligned. Columns drop out in a fixed order as the window narrows, name and progress last. |
 | Progress bar | A thin bar filled in the state colour, with the percentage beside it in the text colour; one decimal. Never text on top of the fill, where it cannot keep its contrast. |
 | Status | The state's word in the state's colour; paused and queued in `dim`. An error shows what went wrong, ellipsized, in full on hover. |
 | Icons | One set per front end, drawn as outlines in the text colour on a 16 px grid: the icon font in the native apps, the inline SVGs in `app.js` on the web. No emoji or Unicode symbols standing in for icons. A button that shows only its icon has its name as tooltip and accessible label. |
 | Dialog | Title, content, actions bottom-right with the primary action last. Escape closes, Enter confirms. Destructive choices are an explicit checkbox, never the default. The button that removes or deletes is filled `red`, not `accent`. |
 | Field | Label above, 32 px high. A change is saved when the field is left; failures are reported and the old value restored. Placeholder text says what an empty field means ("Default", "Unlimited"). |
-| Notification | Short, bottom corner, stacks, disappears by itself; errors stay longer than confirmations. A dot in `red` or `green` says which it is. Never a modal for something that did not need a decision. |
+| Notification | Short, bottom corner, stacks, disappears by itself; errors stay longer than confirmations. A dot in `red` or `green` says which it is. Never a modal for something that did not need a decision. On the desktop it takes the place of the status bar's left text for a few seconds. |
+| Panel | Details, labels and RSS open over the list as one kind of sheet: title, a scrolling body of headed sections, actions bottom-right. Facts are two columns (dim name, value); editable things are fields with their caption above; a list of things has a small remove button per line and an "add" field with its button below. The same sections in the same order on the web and on the desktop. |
 | Empty state | One line saying what is missing and one saying how to fix it. |
 | Status bar | Total rates, counts, DHT, port; the same facts in the same order on every front end. |
 

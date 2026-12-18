@@ -6,6 +6,8 @@ mod app;
 #[cfg(windows)]
 mod icon;
 #[cfg(windows)]
+mod logo;
+#[cfg(windows)]
 mod native;
 
 #[cfg(windows)]

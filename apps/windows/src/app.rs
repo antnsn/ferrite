@@ -4,14 +4,14 @@
 //! menu, file dialogs, drag-and-drop and the clipboard.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::num::NonZeroIsize;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use ferrite_api::{Controller, server};
@@ -20,7 +20,9 @@ use ferrite_engine::{AddOptions, InfoHash, Magnet, Metainfo, QueueMove, Session}
 use ferrite_render::Canvas;
 use ferrite_ui::APP_NAME;
 use ferrite_ui::dialog::{AddDialog, DialogFile, DialogKind};
-use ferrite_ui::view::{Action, Command, Key, Modifiers, MouseButton, Theme, View};
+use ferrite_ui::panels::{Request, Tag};
+use ferrite_ui::view::{Action, Command, Key, Labels, Modifiers, MouseButton, Theme, View};
+use serde_json::Value;
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle, Win32WindowHandle, WindowsDisplayHandle};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
@@ -46,12 +48,18 @@ const ID_OPEN_FOLDER: usize = 113;
 const ID_SELECT_FILES: usize = 114;
 const ID_QUEUE_TOP: usize = 115;
 const ID_QUEUE_BOTTOM: usize = 116;
+const ID_DETAILS: usize = 117;
+const ID_RECHECK: usize = 118;
+/// "No category", then one id per category in the context menu.
+const ID_CATEGORY: usize = 300;
 const ID_TRAY_OPEN: usize = 120;
 const ID_TRAY_PAUSE_ALL: usize = 121;
 const ID_TRAY_RESUME_ALL: usize = 122;
 const ID_TRAY_EXIT: usize = 123;
 /// Notification-area icon callbacks.
 const WM_TRAY: u32 = WM_APP + 1;
+/// The worker has answers for the view's requests.
+const WM_ANSWERS: u32 = WM_APP + 2;
 /// Registered message a second instance broadcasts to surface this one.
 static SHOW_MESSAGE: AtomicU32 = AtomicU32::new(0);
 const REFRESH_TIMER: usize = 1;
@@ -61,6 +69,11 @@ const CF_UNICODETEXT: u32 = 13;
 const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 /// Smallest window, in logical pixels.
 const MIN_SIZE: (i32, i32) = (760, 440);
+/// The window's first size, in logical pixels: wide enough for every column.
+const FIRST_SIZE: (f32, f32) = (1440.0, 840.0);
+
+/// Answers to the view's requests, filled in by the worker thread.
+type Answers = Arc<Mutex<VecDeque<(Tag, Result<Value, String>)>>>;
 
 /// Something waiting for the user's answer in the add dialog.
 enum Pending {
@@ -76,6 +89,11 @@ struct App {
     /// What the dialog on screen is about.
     current: Option<Pending>,
     ctrl: Arc<Controller>,
+    /// What the panels ask of the control API goes to a worker thread, in
+    /// order, so that a slow call (reading a feed, searching indexers)
+    /// does not freeze the window.
+    requests: mpsc::Sender<Request>,
+    answers: Answers,
     state_dir: PathBuf,
     /// Configuration generation the view and shell last synced to.
     generation: u64,
@@ -240,6 +258,43 @@ fn tray_menu(hwnd: HWND) {
     }
 }
 
+/// Start the thread that carries out the view's requests.
+fn start_worker(hwnd: HWND, ctrl: Arc<Controller>) -> (mpsc::Sender<Request>, Answers) {
+    let (tx, rx) = mpsc::channel::<Request>();
+    let answers = Answers::default();
+    let (out, window) = (answers.clone(), hwnd as isize);
+    std::thread::spawn(move || {
+        for request in rx {
+            let result = ferrite_api::call(&ctrl, request.method, &request.params);
+            out.lock().unwrap().push_back((request.tag, result));
+            unsafe { PostMessageW(window as HWND, WM_ANSWERS, 0, 0) };
+        }
+    });
+    (tx, answers)
+}
+
+/// Hand what the view has asked for to the worker.
+fn send_requests(_hwnd: HWND) {
+    with_app(|app| {
+        for request in app.view.take_requests() {
+            let _ = app.requests.send(request);
+        }
+    });
+}
+
+/// Give the view the answers that have come in.
+fn take_answers(hwnd: HWND) {
+    with_app(|app| {
+        let answers: Vec<_> = app.answers.lock().unwrap().drain(..).collect();
+        for (tag, result) in answers {
+            app.view.response(tag, result);
+        }
+    });
+    send_requests(hwnd);
+    refresh(hwnd);
+    invalidate(hwnd);
+}
+
 /// Apply one setting chosen on the Settings page.
 fn set_setting(hwnd: HWND, key: &str, value: &str) {
     let result = with_app(|app| app.ctrl.set(key, value));
@@ -367,7 +422,10 @@ pub fn run() {
             return;
         }
         let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
-        SetWindowPos(hwnd, null_mut(), 0, 0, (1200.0 * scale) as i32, (740.0 * scale) as i32, SWP_NOMOVE | SWP_NOZORDER);
+        // As large as the list likes, but not larger than the screen.
+        let fit = |want: f32, screen: i32| ((want * scale) as i32).min(screen - (80.0 * scale) as i32);
+        let size = (fit(FIRST_SIZE.0, GetSystemMetrics(SM_CXSCREEN)), fit(FIRST_SIZE.1, GetSystemMetrics(SM_CYSCREEN)));
+        SetWindowPos(hwnd, null_mut(), 0, 0, size.0, size.1, SWP_NOMOVE | SWP_NOZORDER);
 
         let (width, height) = client_size(hwnd);
         let mut handle = Win32WindowHandle::new(NonZeroIsize::new(hwnd as isize).unwrap());
@@ -393,11 +451,14 @@ pub fn run() {
             "claude mcp add ferrite -- \"{}\" mcp",
             cli.map_or("ferrite-cli.exe".into(), |p| p.to_string_lossy().into_owned())
         );
+        let (requests, answers) = start_worker(hwnd, ctrl.clone());
         APP.with(|cell| {
             *cell.borrow_mut() = Some(App {
                 queue: VecDeque::new(),
                 current: None,
                 ctrl,
+                requests,
+                answers,
                 state_dir: paths.state_dir.clone(),
                 generation: u64::MAX,
                 icon,
@@ -454,7 +515,14 @@ pub fn run() {
 fn refresh(hwnd: HWND) {
     let changed = with_app(|app| {
         let torrents = app.ctrl.session.torrents();
-        app.view.set_data(torrents, app.ctrl.session.dht_nodes(), app.ctrl.session.listen_port())
+        let labels: HashMap<InfoHash, Labels> = torrents
+            .iter()
+            .map(|t| (t.info_hash, Labels { category: app.ctrl.category_of(&t.info_hash), tags: app.ctrl.tags_of(&t.info_hash) }))
+            .filter(|(_, l)| !l.category.is_empty() || !l.tags.is_empty())
+            .collect();
+        let categories = app.ctrl.categories().into_keys().collect();
+        let relabelled = app.view.set_labels(labels, categories, app.ctrl.tags());
+        app.view.set_data(torrents, app.ctrl.session.dht_nodes(), app.ctrl.session.listen_port()) || relabelled
     });
     if changed == Some(true) {
         invalidate(hwnd);
@@ -464,6 +532,52 @@ fn refresh(hwnd: HWND) {
 fn paint(app: &mut App) {
     let scene = app.view.scene();
     app.canvas.render(&scene, app.scale);
+}
+
+/// What to add: the bytes of a `.torrent`, or a magnet link.
+enum Source<'a> {
+    Torrent(&'a [u8]),
+    Magnet(&'a str),
+}
+
+/// How to add it. Without a save path the category's applies, then the default.
+#[derive(Default)]
+struct Choices {
+    save_dir: Option<PathBuf>,
+    category: String,
+    tags: Vec<String>,
+    /// `None` follows the "add paused" setting.
+    paused: Option<bool>,
+    skip: Vec<bool>,
+}
+
+/// Add one torrent the way the control API does: in the folder for
+/// incomplete downloads if one is set, with its category and tags.
+fn add_one(ctrl: &Controller, source: Source, choices: Choices) -> Result<(), String> {
+    let category = choices.category.trim();
+    let save = choices.save_dir.or_else(|| ctrl.category_save_path(category));
+    let (save_dir, move_to) = ctrl.destination(save);
+    let session = &ctrl.session;
+    let hash = match source {
+        Source::Torrent(bytes) => session
+            .add_torrent_with(bytes, AddOptions { save_dir, paused: choices.paused, skip: choices.skip, skip_check: false })
+            .map_err(|e| e.to_string())?,
+        Source::Magnet(uri) => {
+            let hash = session.add_magnet(uri, save_dir).map_err(|e| e.to_string())?;
+            match choices.paused {
+                Some(true) => session.pause(&hash).map_err(|e| e.to_string())?,
+                Some(false) => session.resume(&hash).map_err(|e| e.to_string())?,
+                None => {}
+            }
+            hash
+        }
+    };
+    ctrl.move_when_complete(&hash, move_to);
+    ctrl.add_tags(&hash, &choices.tags);
+    if !category.is_empty() {
+        ctrl.set_category(&hash, category)?;
+    }
+    Ok(())
 }
 
 /// Add `.torrent` paths and magnet links, reporting failures in one dialog.
@@ -490,12 +604,12 @@ fn add_sources(hwnd: HWND, sources: &[String]) {
                     app.queue.push_back((Pending::Magnet { uri: src.clone() }, dialog));
                     Ok(())
                 } else {
-                    app.ctrl.session.add_magnet(src, None).map(drop).map_err(|e| e.to_string())
+                    add_one(&app.ctrl, Source::Magnet(src), Choices::default())
                 }
             } else {
                 std::fs::read(src).map_err(|e| e.to_string()).and_then(|bytes| {
                     if !config.downloads.add_dialog {
-                        return app.ctrl.session.add_torrent_bytes(&bytes, None).map(drop).map_err(|e| e.to_string());
+                        return add_one(&app.ctrl, Source::Torrent(&bytes), Choices::default());
                     }
                     let meta = Metainfo::from_bytes(&bytes).map_err(|e| e.to_string())?;
                     let files = meta
@@ -547,16 +661,20 @@ fn finish_dialog(hwnd: HWND, confirmed: bool) {
         if !confirmed {
             return None;
         }
-        let session = &app.ctrl.session;
-        let save_dir = Some(PathBuf::from(&dialog.save_dir));
+        // A save path left as it was offered gives way to the category's.
+        let offered = app.ctrl.config().downloads.save_path.to_string_lossy().into_owned();
+        let typed = dialog.save_dir.trim();
+        let choices = Choices {
+            save_dir: (!typed.is_empty() && typed != offered).then(|| PathBuf::from(typed)),
+            category: dialog.category.clone(),
+            tags: dialog.tags.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect(),
+            paused: Some(!dialog.start),
+            skip: dialog.skip(),
+        };
         let result = match pending {
-            Pending::Torrent { bytes } => session
-                .add_torrent_with(&bytes, AddOptions { save_dir, paused: Some(!dialog.start), skip: dialog.skip(), skip_check: false })
-                .map(drop),
-            Pending::Magnet { uri } => session.add_magnet(&uri, save_dir).and_then(|hash| {
-                if dialog.start { session.resume(&hash) } else { session.pause(&hash) }
-            }),
-            Pending::SelectFiles { hash } => session.set_skipped(&hash, &dialog.skip()),
+            Pending::Torrent { bytes } => add_one(&app.ctrl, Source::Torrent(&bytes), choices),
+            Pending::Magnet { uri } => add_one(&app.ctrl, Source::Magnet(&uri), choices),
+            Pending::SelectFiles { hash } => app.ctrl.session.set_skipped(&hash, &dialog.skip()).map_err(|e| e.to_string()),
         };
         result.err().map(|e| format!("{}: {e}", dialog.name))
     })
@@ -760,11 +878,30 @@ fn context_menu(hwnd: HWND, x: f32, y: f32) {
         let item = |id: usize, text: &str| {
             AppendMenuW(menu, MF_STRING, id, w(text).as_ptr());
         };
+        // The categories there are, with the selection's own one ticked.
+        let (categories, current) = with_app(|app| {
+            let picked = app.view.selected();
+            let first = picked.first().map(|h| app.ctrl.category_of(h));
+            let same = picked.iter().all(|h| Some(app.ctrl.category_of(h)) == first);
+            (app.ctrl.categories().into_keys().collect::<Vec<_>>(), first.filter(|_| same))
+        })
+        .unwrap_or_default();
+        let submenu = CreatePopupMenu();
+        let tick = |name: &str| if current.as_deref() == Some(name) { MF_STRING | MF_CHECKED } else { MF_STRING };
+        AppendMenuW(submenu, tick(""), ID_CATEGORY, w("(None)").as_ptr());
+        for (i, name) in categories.iter().enumerate() {
+            // An ampersand would otherwise underline the next letter.
+            AppendMenuW(submenu, tick(name), ID_CATEGORY + 1 + i, w(&name.replace('&', "&&")).as_ptr());
+        }
+
         item(ID_RESUME, "&Resume");
         item(ID_PAUSE, "&Pause");
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        item(ID_DETAILS, "De&tails…\tEnter");
         item(ID_OPEN_FOLDER, "Open &destination folder");
         item(ID_SELECT_FILES, "Select &files…");
+        AppendMenuW(menu, MF_POPUP, submenu as usize, w("&Category").as_ptr());
+        item(ID_RECHECK, "Check files a&gain");
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         item(ID_QUEUE_TOP, "Move to &top of queue");
         item(ID_QUEUE_BOTTOM, "Move to &bottom of queue");
@@ -773,6 +910,36 @@ fn context_menu(hwnd: HWND, x: f32, y: f32) {
         let chosen = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD, pt.x, pt.y, 0, hwnd, null());
         DestroyMenu(menu);
         let cmd = match chosen as usize {
+            ID_DETAILS => {
+                with_app(|app| app.view.open_details());
+                send_requests(hwnd);
+                invalidate(hwnd);
+                return;
+            }
+            ID_RECHECK => {
+                with_app(|app| {
+                    for h in app.view.selected() {
+                        let _ = app.ctrl.session.recheck(&h);
+                    }
+                    app.view.toast("Checking the files again", true);
+                });
+                refresh(hwnd);
+                invalidate(hwnd);
+                return;
+            }
+            id if id >= ID_CATEGORY && id <= ID_CATEGORY + categories.len() => {
+                let name = if id == ID_CATEGORY { "" } else { categories[id - ID_CATEGORY - 1].as_str() };
+                with_app(|app| {
+                    for h in app.view.selected() {
+                        if let Err(e) = app.ctrl.set_category(&h, name) {
+                            app.view.toast(e, false);
+                        }
+                    }
+                });
+                refresh(hwnd);
+                invalidate(hwnd);
+                return;
+            }
             ID_RESUME => Command::Resume,
             ID_PAUSE => Command::Pause,
             ID_OPEN_FOLDER => Command::OpenFolder,
@@ -820,8 +987,22 @@ fn perform(hwnd: HWND, action: Option<Action>) {
         }
         Some(Action::DialogConfirm) => finish_dialog(hwnd, true),
         Some(Action::DialogCancel) => finish_dialog(hwnd, false),
+        Some(Action::PanelBrowse) => {
+            if let Some(dir) = native::pick_folder(hwnd, "Move to") {
+                with_app(|app| app.view.panel_folder(dir));
+                invalidate(hwnd);
+            }
+        }
+        Some(Action::PickTorrent) => {
+            if let Some(path) = unsafe { pick_torrents(hwnd) }.into_iter().next() {
+                with_app(|app| app.view.panel_torrent(path));
+                invalidate(hwnd);
+            }
+        }
         Some(Action::None) | None => {}
     }
+    // Whatever just happened may have made a panel ask for something.
+    send_requests(hwnd);
 }
 
 fn modifiers() -> Modifiers {
@@ -849,6 +1030,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     DestroyWindow(hwnd);
                 }
             }
+            WM_ANSWERS => take_answers(hwnd),
             WM_TRAY => match lparam as u32 & 0xFFFF {
                 WM_LBUTTONUP | WM_LBUTTONDBLCLK => restore_window(hwnd),
                 WM_RBUTTONUP => tray_menu(hwnd),
@@ -921,6 +1103,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 if stale == Some(true) {
                     sync_config(hwnd);
                 }
+                // Notifications time out, and an open details panel follows its torrent.
+                if with_app(|app| app.view.tick()) == Some(true) {
+                    invalidate(hwnd);
+                }
+                send_requests(hwnd);
                 // Nothing to draw while minimised or hidden; showing it repaints.
                 if IsIconic(hwnd) == 0 && IsWindowVisible(hwnd) != 0 {
                     refresh(hwnd);
@@ -993,11 +1180,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     VK_ESCAPE => Some(Key::Escape),
                     VK_RETURN => Some(Key::Enter),
                     VK_BACK => Some(Key::Backspace),
+                    VK_TAB => Some(Key::Tab),
                     0x41 if mods.ctrl => Some(Key::SelectAll), // Ctrl+A
                     _ => None,
                 };
-                let (in_settings, typing) =
-                    with_app(|app| (app.view.settings_open() || app.view.dialog_open(), app.view.wants_text())).unwrap_or((false, false));
+                let (in_settings, typing) = with_app(|app| {
+                    (app.view.settings_open() || app.view.dialog_open() || app.view.panel_open(), app.view.wants_text())
+                })
+                .unwrap_or((false, false));
+                // Ctrl+A in a text field is not "select every torrent".
+                let key = key.filter(|k| !(typing && *k == Key::SelectAll));
                 if let Some(key) = key {
                     perform(hwnd, with_app(|app| app.view.key(key, mods)));
                 } else if typing {
@@ -1013,6 +1205,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         VK_DELETE => command(hwnd, Command::Remove),
                         0x4F if mods.ctrl => command(hwnd, Command::AddTorrent), // Ctrl+O
                         0x56 if mods.ctrl => command(hwnd, Command::AddMagnet),  // Ctrl+V
+                        0x46 if mods.ctrl => {
+                            // Ctrl+F
+                            if with_app(|app| app.view.focus_search()) == Some(true) {
+                                invalidate(hwnd);
+                            }
+                        }
                         _ => {}
                     }
                 }

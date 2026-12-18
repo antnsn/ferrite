@@ -73,7 +73,9 @@ draws the real window:
 | | |
 | --- | --- |
 | ![Main window, dark](docs/images/desktop-dark.png) | ![Main window, light](docs/images/desktop-light.png) |
-| ![Add dialog](docs/images/desktop-add-dialog.png) | ![Settings](docs/images/desktop-settings.png) |
+| ![Torrent details](docs/images/desktop-details.png) | ![Categories and tags](docs/images/desktop-labels.png) |
+| ![RSS feeds and download rules](docs/images/desktop-feeds.png) | ![Add dialog](docs/images/desktop-add-dialog.png) |
+| ![Settings](docs/images/desktop-settings.png) | |
 
 ## Docker
 
@@ -152,9 +154,13 @@ is the guide for both.
 
 Not there yet: desktop apps for macOS and Linux, SOCKS5 for UDP (the DHT,
 UDP trackers and µTP do not go through a proxy; `proxy.only` switches them
-off instead), and µTP hole punching. Categories, tags, per-torrent limits,
-cross-seeding and RSS are in the web interface and the API, not yet in the
-desktop app.
+off instead), and µTP hole punching.
+
+The desktop app and the web interface do the same things: categories and
+tags, per-torrent limits and seeding rules, moving a torrent, file
+selection, rechecking, cross-seeding and RSS. The desktop app has no
+tooltips yet, and its text fields take typing, Backspace and paste but have
+no caret movement or selection.
 
 Protocol encryption and µTP are tested against qBittorrent 5.3 (libtorrent)
 in both directions, by hand; the automated tests run Ferrite against itself.

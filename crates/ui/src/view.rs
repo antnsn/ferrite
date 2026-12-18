@@ -4,15 +4,18 @@
 //! be tested without a window.
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use ferrite_config::Config;
 use ferrite_engine::{InfoHash, TorrentState, TorrentStatus};
+use serde_json::Value;
 
 use crate::dialog::{AddDialog, DialogAction};
+use crate::panels::{Panel, PanelEvent, Request, Tag};
 use crate::scene::{Align, Font, Rect, Rgba, Scene, Text};
 use crate::settings::{PageAction, SettingsPage};
-use crate::{format_rate, format_size, row_cells};
+use crate::sheet::SheetEvent;
+use crate::{format_eta, format_rate, format_size, format_state};
 
 const TOOLBAR_H: f32 = 52.0;
 const SIDEBAR_W: f32 = 200.0;
@@ -39,7 +42,17 @@ mod icon {
     pub const SORT_UP: char = '\u{E70E}';
     pub const SORT_DOWN: char = '\u{E70D}';
     pub const SETTINGS: char = '\u{E713}';
+    pub const INFO: char = '\u{E946}';
+    pub const TOP: char = '\u{E74A}';
+    pub const BOTTOM: char = '\u{E74B}';
+    pub const FEED: char = '\u{E701}';
+    pub const TAG: char = '\u{E8EC}';
+    pub const SEARCH: char = '\u{E721}';
+    pub const FOLDER: char = '\u{E8B7}';
 }
+
+/// How long a notification stays, in [`View::tick`]s.
+const TOAST_TICKS: u8 = 9;
 
 #[derive(Clone, Debug)]
 pub struct Theme {
@@ -140,6 +153,17 @@ pub enum Action {
     DialogCancel,
     /// Show the torrent context menu at this point (logical pixels).
     ContextMenu { x: f32, y: f32 },
+    /// The open panel wants a native folder picker; answer with [`View::panel_folder`].
+    PanelBrowse,
+    /// The open panel wants a native `.torrent` picker; answer with [`View::panel_torrent`].
+    PickTorrent,
+}
+
+/// A torrent's category and tags, which the engine does not know about.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Labels {
+    pub category: String,
+    pub tags: Vec<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -203,36 +227,83 @@ pub enum Key {
     Escape,
     Enter,
     Backspace,
+    Tab,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ColId {
+    Num,
+    Name,
+    Size,
+    Progress,
+    Status,
+    Category,
+    Tags,
+    Peers,
+    Down,
+    Up,
+    Eta,
+    Ratio,
 }
 
 struct Col {
+    id: ColId,
     title: &'static str,
     /// Logical width; 0 means "take the remaining space".
     width: f32,
     align: Align,
 }
 
-const COLS: [Col; 9] = [
-    Col { title: "Name", width: 0.0, align: Align::Left },
-    Col { title: "Size", width: 82.0, align: Align::Right },
-    Col { title: "Progress", width: 156.0, align: Align::Left },
-    Col { title: "Status", width: 140.0, align: Align::Left },
-    Col { title: "Seeds", width: 58.0, align: Align::Right },
-    Col { title: "Peers", width: 58.0, align: Align::Right },
-    Col { title: "Down", width: 98.0, align: Align::Right },
-    Col { title: "Up", width: 98.0, align: Align::Right },
-    Col { title: "ETA", width: 76.0, align: Align::Right },
+const COLS: [Col; 12] = [
+    Col { id: ColId::Num, title: "#", width: 44.0, align: Align::Right },
+    Col { id: ColId::Name, title: "Name", width: 0.0, align: Align::Left },
+    Col { id: ColId::Size, title: "Size", width: 80.0, align: Align::Right },
+    Col { id: ColId::Progress, title: "Progress", width: 150.0, align: Align::Left },
+    Col { id: ColId::Status, title: "Status", width: 124.0, align: Align::Left },
+    Col { id: ColId::Category, title: "Category", width: 104.0, align: Align::Left },
+    Col { id: ColId::Tags, title: "Tags", width: 112.0, align: Align::Left },
+    Col { id: ColId::Peers, title: "Peers", width: 70.0, align: Align::Right },
+    Col { id: ColId::Down, title: "Down", width: 90.0, align: Align::Right },
+    Col { id: ColId::Up, title: "Up", width: 90.0, align: Align::Right },
+    Col { id: ColId::Eta, title: "ETA", width: 72.0, align: Align::Right },
+    Col { id: ColId::Ratio, title: "Ratio", width: 56.0, align: Align::Right },
 ];
-const COL_PROGRESS: usize = 2;
-const COL_STATUS: usize = 3;
+const COL_NAME: usize = 1;
 const MIN_NAME_W: f32 = 220.0;
 /// Columns given up, in this order, when the window is too narrow.
-const HIDE_ORDER: [usize; 7] = [5, 4, 8, 1, 7, 3, 6];
+const HIDE_ORDER: [ColId; 10] = [
+    ColId::Tags,
+    ColId::Ratio,
+    ColId::Num,
+    ColId::Peers,
+    ColId::Eta,
+    ColId::Category,
+    ColId::Size,
+    ColId::Up,
+    ColId::Status,
+    ColId::Down,
+];
 
-struct Button {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Tool {
+    AddTorrent,
+    AddMagnet,
+    Resume,
+    Pause,
+    Remove,
+    Details,
+    QueueTop,
+    QueueBottom,
+    Feeds,
+    Labels,
+    Settings,
+}
+
+struct ToolSpec {
+    tool: Tool,
     icon: char,
     label: &'static str,
-    command: Command,
+    /// Width with the label showing.
     width: f32,
     /// Only meaningful with a selection.
     per_torrent: bool,
@@ -240,21 +311,44 @@ struct Button {
     gap: f32,
 }
 
-const BUTTONS: [Button; 5] = [
-    Button { icon: icon::ADD, label: "Add torrent", command: Command::AddTorrent, width: 124.0, per_torrent: false, gap: 12.0 },
-    Button { icon: icon::LINK, label: "Add magnet", command: Command::AddMagnet, width: 122.0, per_torrent: false, gap: 8.0 },
-    Button { icon: icon::PLAY, label: "Resume", command: Command::Resume, width: 98.0, per_torrent: true, gap: 24.0 },
-    Button { icon: icon::PAUSE, label: "Pause", command: Command::Pause, width: 90.0, per_torrent: true, gap: 8.0 },
-    Button { icon: icon::DELETE, label: "Remove", command: Command::Remove, width: 100.0, per_torrent: true, gap: 8.0 },
+/// Left side of the toolbar, in order.
+const TOOLS: [ToolSpec; 8] = [
+    ToolSpec { tool: Tool::AddTorrent, icon: icon::ADD, label: "Add torrent", width: 124.0, per_torrent: false, gap: 12.0 },
+    ToolSpec { tool: Tool::AddMagnet, icon: icon::LINK, label: "Add magnet", width: 122.0, per_torrent: false, gap: 8.0 },
+    ToolSpec { tool: Tool::Resume, icon: icon::PLAY, label: "Resume", width: 98.0, per_torrent: true, gap: 24.0 },
+    ToolSpec { tool: Tool::Pause, icon: icon::PAUSE, label: "Pause", width: 90.0, per_torrent: true, gap: 8.0 },
+    ToolSpec { tool: Tool::Remove, icon: icon::DELETE, label: "Remove", width: 100.0, per_torrent: true, gap: 8.0 },
+    ToolSpec { tool: Tool::Details, icon: icon::INFO, label: "Details", width: 96.0, per_torrent: true, gap: 24.0 },
+    ToolSpec { tool: Tool::QueueTop, icon: icon::TOP, label: "", width: 34.0, per_torrent: true, gap: 8.0 },
+    ToolSpec { tool: Tool::QueueBottom, icon: icon::BOTTOM, label: "", width: 34.0, per_torrent: true, gap: 4.0 },
 ];
+/// Right side of the toolbar, from the left.
+const TOOLS_RIGHT: [ToolSpec; 3] = [
+    ToolSpec { tool: Tool::Feeds, icon: icon::FEED, label: "RSS", width: 74.0, per_torrent: false, gap: 8.0 },
+    ToolSpec { tool: Tool::Labels, icon: icon::TAG, label: "Labels", width: 92.0, per_torrent: false, gap: 8.0 },
+    ToolSpec { tool: Tool::Settings, icon: icon::SETTINGS, label: "", width: 34.0, per_torrent: false, gap: 8.0 },
+];
+const ICON_ONLY_W: f32 = 34.0;
+
+/// One line of the sidebar.
+#[derive(Clone, PartialEq, Debug)]
+enum Side {
+    Heading(&'static str),
+    Status(usize),
+    /// A category; the empty name stands for torrents without one.
+    Category(String),
+    Tag(String),
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Hit {
     None,
-    Button(usize),
-    Filter(usize),
+    Tool(Tool),
+    Search,
+    /// Index into [`View::side_rows`].
+    Side(usize),
     Header(usize),
-    Settings,
+    AltLimits,
     /// Index into the filtered, sorted order.
     Row(usize),
     List,
@@ -268,6 +362,17 @@ pub struct View {
     /// Indices into `data` after filtering and sorting.
     order: Vec<usize>,
     filter: Filter,
+    /// Only torrents in this category ("" for those without one).
+    category: Option<String>,
+    /// Only torrents with this tag.
+    tag: Option<String>,
+    /// Only torrents whose name contains this, whatever the case.
+    search: String,
+    search_focus: bool,
+    labels: HashMap<InfoHash, Labels>,
+    categories: Vec<String>,
+    tags: Vec<String>,
+    side_scroll: f32,
     /// Column and whether descending; `None` keeps the order torrents were added in.
     sort: Option<(usize, bool)>,
     selected: HashSet<InfoHash>,
@@ -283,6 +388,13 @@ pub struct View {
     page: Option<SettingsPage>,
     /// A modal dialog over everything else.
     dialog: Option<AddDialog>,
+    /// A panel over the list: details, labels, feeds.
+    panel: Option<Panel>,
+    /// What the panels have asked for; see [`View::take_requests`].
+    outbox: Vec<Request>,
+    /// A short notification: the text, whether it is good news, and how long it stays.
+    toast: Option<(String, bool, u8)>,
+    ticks: u32,
     /// Shown on the settings page: how to register Ferrite with an MCP client.
     pub agent_command: String,
     pub config_path: String,
@@ -297,6 +409,14 @@ impl View {
             data: Vec::new(),
             order: Vec::new(),
             filter: Filter::All,
+            category: None,
+            tag: None,
+            search: String::new(),
+            search_focus: false,
+            labels: HashMap::new(),
+            categories: Vec::new(),
+            tags: Vec::new(),
+            side_scroll: 0.0,
             sort: None,
             selected: HashSet::new(),
             anchor: None,
@@ -308,6 +428,10 @@ impl View {
             config: Config::default(),
             page: None,
             dialog: None,
+            panel: None,
+            outbox: Vec::new(),
+            toast: None,
+            ticks: 0,
             agent_command: String::new(),
             config_path: String::new(),
         }
@@ -336,6 +460,31 @@ impl View {
         self.port = port;
         self.rebuild_order();
         true
+    }
+
+    /// Each torrent's category and tags, and every category and tag there
+    /// is. Returns false when nothing changed.
+    pub fn set_labels(&mut self, labels: HashMap<InfoHash, Labels>, categories: Vec<String>, tags: Vec<String>) -> bool {
+        if self.labels == labels && self.categories == categories && self.tags == tags {
+            return false;
+        }
+        self.labels = labels;
+        self.categories = categories;
+        self.tags = tags;
+        // A filter on something that no longer exists would hide everything.
+        if self.category.as_ref().is_some_and(|c| !c.is_empty() && !self.categories.contains(c)) {
+            self.category = None;
+        }
+        if self.tag.as_ref().is_some_and(|t| !self.tags.contains(t)) {
+            self.tag = None;
+        }
+        self.side_scroll = self.side_scroll.min(self.side_max_scroll());
+        self.rebuild_order();
+        true
+    }
+
+    fn label(&self, hash: &InfoHash) -> Option<&Labels> {
+        self.labels.get(hash)
     }
 
     /// Selected torrents, in display order.
@@ -411,12 +560,182 @@ impl View {
 
     /// Whether typed characters belong to a text field right now.
     pub fn wants_text(&self) -> bool {
-        self.page.as_ref().is_some_and(SettingsPage::editing)
+        if let Some(d) = &self.dialog {
+            return d.editing();
+        }
+        if let Some(p) = &self.panel {
+            return p.sheet().editing();
+        }
+        match &self.page {
+            Some(p) => p.editing(),
+            None => self.search_focus,
+        }
     }
 
     /// Typed or pasted text. Returns true if the view needs repainting.
     pub fn text_input(&mut self, text: &str) -> bool {
-        self.page.as_mut().is_some_and(|p| p.text_input(text))
+        if let Some(d) = &mut self.dialog {
+            return d.text_input(text);
+        }
+        if let Some(p) = &mut self.panel {
+            return p.sheet_mut().text_input(text);
+        }
+        if let Some(p) = &mut self.page {
+            return p.text_input(text);
+        }
+        if !self.search_focus {
+            return false;
+        }
+        let before = self.search.len();
+        self.search.extend(text.chars().filter(|c| !c.is_control()).take(200));
+        self.scroll = 0.0;
+        self.rebuild_order();
+        self.search.len() != before
+    }
+
+    // ---- panels ----------------------------------------------------------
+
+    fn open_panel(&mut self, panel: Panel) {
+        self.outbox.extend(panel.loads());
+        self.panel = Some(panel);
+        self.search_focus = false;
+    }
+
+    /// Show the details of the first selected torrent. False without a selection.
+    pub fn open_details(&mut self) -> bool {
+        let Some(hash) = self.selected().into_iter().next() else { return false };
+        let name = self.status(&hash).map(|t| t.name.clone()).unwrap_or_default();
+        self.open_panel(Panel::details(ferrite_engine::hex(&hash), name));
+        true
+    }
+
+    pub fn open_labels(&mut self) {
+        self.open_panel(Panel::labels());
+    }
+
+    pub fn open_feeds(&mut self) {
+        self.open_panel(Panel::feeds());
+    }
+
+    pub fn panel_open(&self) -> bool {
+        self.panel.is_some()
+    }
+
+    /// Put the caret in the search field, if the list is showing.
+    pub fn focus_search(&mut self) -> bool {
+        let free = self.dialog.is_none() && self.panel.is_none() && self.page.is_none();
+        self.search_focus = free && self.search_rect().w > 0.0;
+        self.search_focus
+    }
+
+    /// What the panels want from the control API since the last call. The
+    /// shell runs each request, in order, and answers with [`View::response`].
+    /// Call this after every input event and every [`View::tick`].
+    pub fn take_requests(&mut self) -> Vec<Request> {
+        std::mem::take(&mut self.outbox)
+    }
+
+    /// The answer to a request from [`View::take_requests`].
+    pub fn response(&mut self, tag: Tag, result: Result<Value, String>) {
+        let reload = |v: &mut View| {
+            if let Some(p) = &v.panel {
+                v.outbox.extend(p.loads());
+            }
+        };
+        match (tag, result) {
+            (Tag::Done { toast, close }, Ok(_)) => {
+                if let Some(text) = toast {
+                    self.toast(text, true);
+                }
+                if close {
+                    self.panel = None;
+                } else {
+                    reload(self);
+                }
+            }
+            (Tag::Found, Ok(found)) => self.panel = Some(Panel::found(&found)),
+            (Tag::Done { .. } | Tag::Found, Err(e)) => {
+                self.toast(e, false);
+                if let Some(p) = &mut self.panel {
+                    p.idle();
+                }
+                reload(self);
+            }
+            (tag, Ok(value)) => {
+                if let Some(p) = &mut self.panel {
+                    p.response(&tag, &value);
+                }
+            }
+            // Not known until the metadata has been fetched.
+            (Tag::Files, Err(_)) => {}
+            (_, Err(e)) => {
+                self.toast(e, false);
+                self.panel = None;
+            }
+        }
+    }
+
+    /// The folder picked after [`Action::PanelBrowse`].
+    pub fn panel_folder(&mut self, dir: String) {
+        if let Some(p) = &mut self.panel {
+            p.folder_picked(dir);
+        }
+    }
+
+    /// The `.torrent` picked after [`Action::PickTorrent`].
+    pub fn panel_torrent(&mut self, path: String) {
+        if let Some(p) = &mut self.panel {
+            p.torrent_picked(path, &mut self.outbox);
+        }
+    }
+
+    /// Tell the user something in passing; it goes away by itself.
+    pub fn toast(&mut self, text: impl Into<String>, ok: bool) {
+        self.toast = Some((text.into(), ok, TOAST_TICKS));
+    }
+
+    /// Call about twice a second. Returns true if the view needs repainting.
+    pub fn tick(&mut self) -> bool {
+        self.ticks = self.ticks.wrapping_add(1);
+        // An open details panel follows the torrent it is about.
+        if self.ticks % 2 == 0 {
+            if let Some(p) = self.panel.as_ref().filter(|p| p.torrent().is_some()) {
+                self.outbox.extend(p.loads());
+            }
+        }
+        match &mut self.toast {
+            Some((_, _, left)) if *left > 1 => {
+                *left -= 1;
+                false
+            }
+            Some(_) => {
+                self.toast = None;
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn panel_event(&mut self, ev: SheetEvent) -> Action {
+        let Some(p) = &mut self.panel else { return Action::None };
+        match p.event(ev, &mut self.outbox) {
+            PanelEvent::None => Action::None,
+            PanelEvent::Redraw => Action::Redraw,
+            PanelEvent::Close => {
+                self.panel = None;
+                Action::Redraw
+            }
+            PanelEvent::Copy(text) => {
+                self.toast("Copied", true);
+                Action::CopyText(text)
+            }
+            PanelEvent::BrowseFolder => Action::PanelBrowse,
+            PanelEvent::PickTorrent => Action::PickTorrent,
+            PanelEvent::Toast(text) => {
+                self.toast(text, false);
+                Action::Redraw
+            }
+        }
     }
 
     fn page_area(&self) -> Rect {
@@ -439,9 +758,6 @@ impl View {
         }
     }
 
-    fn settings_rect(&self) -> Rect {
-        Rect::new(self.width - 46.0, 10.0, 34.0, TOOLBAR_H - 20.0)
-    }
 
     // ---- layout ----------------------------------------------------------
 
@@ -467,35 +783,107 @@ impl View {
         let list = self.list();
         let mut widths: [f32; COLS.len()] = std::array::from_fn(|i| COLS[i].width);
         let name_w = |widths: &[f32; COLS.len()]| list.w - widths.iter().sum::<f32>() - 10.0;
-        for &c in &HIDE_ORDER {
+        for id in HIDE_ORDER {
             if name_w(&widths) >= MIN_NAME_W {
                 break;
             }
-            widths[c] = 0.0;
+            if let Some(c) = COLS.iter().position(|c| c.id == id) {
+                widths[c] = 0.0;
+            }
         }
         let name = name_w(&widths).max(60.0);
         let mut x = list.x;
         std::array::from_fn(|i| {
-            let w = if i == 0 { name } else { widths[i] };
+            let w = if i == COL_NAME { name } else { widths[i] };
             let col = (x, w);
             x += w;
             col
         })
     }
 
-    fn button_rects(&self) -> [Rect; BUTTONS.len()] {
+    /// The toolbar buttons: each with its rectangle and whether its label
+    /// shows. Labels go first when the window gets narrow.
+    fn tools(&self) -> Vec<(&'static ToolSpec, Rect, bool)> {
+        let wide = |spec: &ToolSpec, level: u8| match (level, spec.tool) {
+            (0, _) => true,
+            (1, Tool::AddTorrent | Tool::AddMagnet) => true,
+            _ => false,
+        };
+        let width = |spec: &ToolSpec, level: u8| if wide(spec, level) && !spec.label.is_empty() { spec.width } else { ICON_ONLY_W };
+        // Room for the search field between the two groups as well.
+        let total = |level: u8| TOOLS.iter().chain(&TOOLS_RIGHT).map(|s| s.gap + width(s, level)).sum::<f32>() + 12.0 + 180.0;
+        let level = (0..3u8).find(|&l| total(l) <= self.width).unwrap_or(2);
+        let mut out = Vec::with_capacity(TOOLS.len() + TOOLS_RIGHT.len());
         let mut x = 0.0;
-        std::array::from_fn(|i| {
-            x += BUTTONS[i].gap;
-            let r = Rect::new(x, 10.0, BUTTONS[i].width, TOOLBAR_H - 20.0);
-            x += BUTTONS[i].width;
-            r
-        })
+        for spec in &TOOLS {
+            x += spec.gap;
+            let w = width(spec, level);
+            out.push((spec, Rect::new(x, 10.0, w, TOOLBAR_H - 20.0), w > ICON_ONLY_W));
+            x += w;
+        }
+        let right: f32 = TOOLS_RIGHT.iter().map(|s| s.gap + width(s, level)).sum();
+        let mut x = self.width - 12.0 - right;
+        for spec in &TOOLS_RIGHT {
+            x += spec.gap;
+            let w = width(spec, level);
+            out.push((spec, Rect::new(x, 10.0, w, TOOLBAR_H - 20.0), w > ICON_ONLY_W));
+            x += w;
+        }
+        out
     }
 
-    fn filter_rect(&self, i: usize) -> Rect {
+    #[cfg(test)]
+    fn tool_rect(&self, tool: Tool) -> Rect {
+        self.tools().into_iter().find(|(s, _, _)| s.tool == tool).map(|(_, r, _)| r).unwrap_or_default()
+    }
+
+    /// The search field sits between the two groups of buttons.
+    fn search_rect(&self) -> Rect {
+        let tools = self.tools();
+        let left = tools[TOOLS.len() - 1].1.right() + 20.0;
+        let right = tools[TOOLS.len()].1.x - 12.0;
+        let w = (right - left).min(280.0);
+        if w < 120.0 { Rect::default() } else { Rect::new(right - w, 10.0, w, TOOLBAR_H - 20.0) }
+    }
+
+    /// The lines of the sidebar: status filters, then categories and tags.
+    fn side_rows(&self) -> Vec<Side> {
+        let mut rows = vec![Side::Heading("STATUS")];
+        rows.extend((0..FILTERS.len()).map(Side::Status));
+        if !self.categories.is_empty() {
+            rows.push(Side::Heading("CATEGORIES"));
+            rows.extend(self.categories.iter().cloned().map(Side::Category));
+            rows.push(Side::Category(String::new()));
+        }
+        if !self.tags.is_empty() {
+            rows.push(Side::Heading("TAGS"));
+            rows.extend(self.tags.iter().cloned().map(Side::Tag));
+        }
+        rows
+    }
+
+    /// Where each sidebar line is, scrolled.
+    fn side_rects(&self, rows: &[Side]) -> Vec<Rect> {
         let s = self.sidebar();
-        Rect::new(s.x + 8.0, s.y + 40.0 + i as f32 * 34.0, s.w - 16.0, 32.0)
+        let mut y = s.y - self.side_scroll;
+        rows.iter()
+            .map(|row| {
+                let heading = matches!(row, Side::Heading(_));
+                let r = if heading { Rect::new(s.x + 8.0, y + 12.0, s.w - 16.0, 20.0) } else { Rect::new(s.x + 8.0, y, s.w - 16.0, 32.0) };
+                y += if heading { 40.0 } else { 34.0 };
+                r
+            })
+            .collect()
+    }
+
+    fn side_max_scroll(&self) -> f32 {
+        let content: f32 = self.side_rows().iter().map(|r| if matches!(r, Side::Heading(_)) { 40.0 } else { 34.0 }).sum();
+        (content + 8.0 - self.sidebar().h).max(0.0)
+    }
+
+    fn alt_rect(&self) -> Rect {
+        let bar = self.status_bar();
+        if bar.w < 700.0 { Rect::default() } else { Rect::new(bar.right() - 236.0 - 16.0 - 158.0, bar.y + 4.0, 158.0, bar.h - 8.0) }
     }
 
     fn row_rect(&self, i: usize) -> Rect {
@@ -513,13 +901,20 @@ impl View {
 
     fn hit(&self, x: f32, y: f32) -> Hit {
         if self.toolbar().contains(x, y) {
-            if self.settings_rect().contains(x, y) {
-                return Hit::Settings;
+            if self.search_rect().contains(x, y) {
+                return Hit::Search;
             }
-            return self.button_rects().iter().position(|r| r.contains(x, y)).map_or(Hit::None, Hit::Button);
+            return self.tools().into_iter().find(|(_, r, _)| r.contains(x, y)).map_or(Hit::None, |(s, _, _)| Hit::Tool(s.tool));
         }
         if self.sidebar().contains(x, y) {
-            return (0..FILTERS.len()).find(|&i| self.filter_rect(i).contains(x, y)).map_or(Hit::None, Hit::Filter);
+            let rows = self.side_rows();
+            let rects = self.side_rects(&rows);
+            return (0..rows.len())
+                .find(|&i| !matches!(rows[i], Side::Heading(_)) && rects[i].contains(x, y))
+                .map_or(Hit::None, Hit::Side);
+        }
+        if self.status_bar().contains(x, y) {
+            return if self.alt_rect().contains(x, y) { Hit::AltLimits } else { Hit::None };
         }
         if self.header().contains(x, y) {
             return self.columns().iter().position(|&(cx, w)| w > 0.0 && x >= cx && x < cx + w).map_or(Hit::None, Hit::Header);
@@ -534,29 +929,76 @@ impl View {
 
     // ---- ordering --------------------------------------------------------
 
+    fn in_category(&self, t: &TorrentStatus, category: &str) -> bool {
+        self.label(&t.info_hash).map_or("", |l| l.category.as_str()) == category
+    }
+
+    fn has_tag(&self, t: &TorrentStatus, tag: &str) -> bool {
+        self.label(&t.info_hash).is_some_and(|l| l.tags.iter().any(|x| x == tag))
+    }
+
+    fn ratio(t: &TorrentStatus) -> f64 {
+        if t.total_size == 0 { 0.0 } else { t.uploaded as f64 / t.total_size as f64 }
+    }
+
     fn rebuild_order(&mut self) {
-        let mut order: Vec<usize> =
-            (0..self.data.len()).filter(|&i| self.filter.matches(&self.data[i])).collect();
+        let needle = self.search.trim().to_lowercase();
+        let mut order: Vec<usize> = (0..self.data.len())
+            .filter(|&i| {
+                let t = &self.data[i];
+                self.filter.matches(t)
+                    && self.category.as_ref().is_none_or(|c| self.in_category(t, c))
+                    && self.tag.as_ref().is_none_or(|tag| self.has_tag(t, tag))
+                    && (needle.is_empty() || t.name.to_lowercase().contains(&needle))
+            })
+            .collect();
         if let Some((col, desc)) = self.sort {
             let data = &self.data;
-            order.sort_by(|&a, &b| {
-                let (a, b) = (&data[a], &data[b]);
-                let ord = match col {
-                    0 => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-                    1 => a.total_size.cmp(&b.total_size),
-                    2 => a.progress.partial_cmp(&b.progress).unwrap_or(Ordering::Equal),
-                    3 => (a.state as u8).cmp(&(b.state as u8)),
-                    4 => a.seeds.cmp(&b.seeds),
-                    5 => (a.peers - a.seeds).cmp(&(b.peers - b.seeds)),
-                    6 => a.down_rate.cmp(&b.down_rate),
-                    7 => a.up_rate.cmp(&b.up_rate),
-                    _ => a.eta.cmp(&b.eta),
+            let labels = &self.labels;
+            let category = |t: &TorrentStatus| labels.get(&t.info_hash).map(|l| l.category.to_lowercase()).unwrap_or_default();
+            let tags = |t: &TorrentStatus| labels.get(&t.info_hash).map(|l| l.tags.join(", ").to_lowercase()).unwrap_or_default();
+            order.sort_by(|&ia, &ib| {
+                let (a, b) = (&data[ia], &data[ib]);
+                let ord = match COLS[col].id {
+                    ColId::Num => ia.cmp(&ib),
+                    ColId::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                    ColId::Size => a.total_size.cmp(&b.total_size),
+                    ColId::Progress => a.progress.partial_cmp(&b.progress).unwrap_or(Ordering::Equal),
+                    ColId::Status => (a.state as u8).cmp(&(b.state as u8)),
+                    ColId::Category => category(a).cmp(&category(b)),
+                    ColId::Tags => tags(a).cmp(&tags(b)),
+                    ColId::Peers => a.peers.cmp(&b.peers),
+                    ColId::Down => a.down_rate.cmp(&b.down_rate),
+                    ColId::Up => a.up_rate.cmp(&b.up_rate),
+                    ColId::Eta => a.eta.cmp(&b.eta),
+                    ColId::Ratio => Self::ratio(a).partial_cmp(&Self::ratio(b)).unwrap_or(Ordering::Equal),
                 };
                 if desc { ord.reverse() } else { ord }
             });
         }
         self.order = order;
         self.clamp_scroll();
+    }
+
+    /// The text of one cell. `index` is the torrent's place in the queue.
+    fn cell(&self, t: &TorrentStatus, index: usize, id: ColId) -> String {
+        match id {
+            ColId::Num => (index + 1).to_string(),
+            ColId::Name => t.name.clone(),
+            ColId::Size if t.total_size == 0 => String::new(),
+            ColId::Size => format_size(t.total_size),
+            ColId::Progress => format!("{:.1}%", (t.progress * 1000.0).floor() / 10.0),
+            ColId::Status => format_state(t),
+            ColId::Category => self.label(&t.info_hash).map(|l| l.category.clone()).unwrap_or_default(),
+            ColId::Tags => self.label(&t.info_hash).map(|l| l.tags.join(", ")).unwrap_or_default(),
+            ColId::Peers if t.peers == 0 => String::new(),
+            ColId::Peers => format!("{} ({})", t.peers, t.seeds),
+            ColId::Down => format_rate(t.down_rate),
+            ColId::Up => format_rate(t.up_rate),
+            ColId::Eta => format_eta(t.eta),
+            ColId::Ratio if t.uploaded == 0 || t.total_size == 0 => String::new(),
+            ColId::Ratio => format!("{:.2}", Self::ratio(t)),
+        }
     }
 
     fn row_hash(&self, i: usize) -> InfoHash {
@@ -589,7 +1031,7 @@ impl View {
 
     /// Returns true if the view needs repainting.
     pub fn mouse_move(&mut self, x: f32, y: f32) -> bool {
-        if self.page.is_some() || self.dialog.is_some() {
+        if self.page.is_some() || self.dialog.is_some() || self.panel.is_some() {
             self.mouse = Some((x, y));
             return true;
         }
@@ -612,6 +1054,13 @@ impl View {
             }
             return Self::dialog_action(d.mouse_down(self.width, self.height, x, y));
         }
+        if let Some(p) = &mut self.panel {
+            if button == MouseButton::Right {
+                return Action::None;
+            }
+            let ev = p.sheet_mut().mouse_down(self.width, self.height, x, y);
+            return self.panel_event(ev);
+        }
         let (toolbar, side, area) = (self.toolbar(), self.sidebar(), self.page_area());
         if let Some(p) = &mut self.page {
             if button == MouseButton::Right {
@@ -621,6 +1070,7 @@ impl View {
             return self.page_action(action);
         }
         let hit = self.hit(x, y);
+        self.search_focus = hit == Hit::Search && button == MouseButton::Left;
         if button == MouseButton::Right {
             return match hit {
                 Hit::Row(i) => {
@@ -665,8 +1115,7 @@ impl View {
                 self.selected.clear();
                 Action::Redraw
             }
-            Hit::Button(_) | Hit::Settings => Action::Redraw,
-            _ => Action::None,
+            _ => Action::Redraw,
         }
     }
 
@@ -674,6 +1123,10 @@ impl View {
     pub fn mouse_up(&mut self, x: f32, y: f32) -> Action {
         if let Some(d) = &mut self.dialog {
             return Self::dialog_action(d.mouse_up(self.width, self.height, x, y));
+        }
+        if let Some(p) = &mut self.panel {
+            let ev = p.sheet_mut().mouse_up(self.width, self.height, x, y);
+            return self.panel_event(ev);
         }
         let (toolbar, side, area) = (self.toolbar(), self.sidebar(), self.page_area());
         if let Some(p) = &mut self.page {
@@ -685,13 +1138,42 @@ impl View {
             return Action::Redraw;
         }
         match pressed {
-            Hit::Button(i) if self.button_enabled(i) => Action::Command(BUTTONS[i].command),
-            Hit::Settings => {
-                self.open_settings();
-                Action::Redraw
+            Hit::Tool(tool) if self.tool_enabled(tool) => match tool {
+                Tool::AddTorrent => Action::Command(Command::AddTorrent),
+                Tool::AddMagnet => Action::Command(Command::AddMagnet),
+                Tool::Resume => Action::Command(Command::Resume),
+                Tool::Pause => Action::Command(Command::Pause),
+                Tool::Remove => Action::Command(Command::Remove),
+                Tool::QueueTop => Action::Command(Command::QueueTop),
+                Tool::QueueBottom => Action::Command(Command::QueueBottom),
+                Tool::Details => {
+                    self.open_details();
+                    Action::Redraw
+                }
+                Tool::Feeds => {
+                    self.open_feeds();
+                    Action::Redraw
+                }
+                Tool::Labels => {
+                    self.open_labels();
+                    Action::Redraw
+                }
+                Tool::Settings => {
+                    self.open_settings();
+                    Action::Redraw
+                }
+            },
+            Hit::AltLimits => {
+                Action::Set { key: "speed.use_alt_limits", value: (!self.config.speed.use_alt_limits).to_string() }
             }
-            Hit::Filter(i) => {
-                self.filter = FILTERS[i].0;
+            Hit::Side(i) => {
+                match self.side_rows().into_iter().nth(i) {
+                    Some(Side::Status(f)) => self.filter = FILTERS[f].0,
+                    // Clicking the active one again shows everything.
+                    Some(Side::Category(c)) => self.category = if self.category.as_ref() == Some(&c) { None } else { Some(c) },
+                    Some(Side::Tag(t)) => self.tag = if self.tag.as_ref() == Some(&t) { None } else { Some(t) },
+                    _ => {}
+                }
                 self.scroll = 0.0;
                 self.rebuild_order();
                 Action::Redraw
@@ -714,9 +1196,17 @@ impl View {
         if let Some(d) = &mut self.dialog {
             return d.wheel(self.width, self.height, lines);
         }
+        if let Some(p) = &mut self.panel {
+            return p.sheet_mut().wheel(self.width, self.height, lines);
+        }
         let area = self.page_area();
         if let Some(p) = &mut self.page {
             return p.wheel(area, lines);
+        }
+        if self.mouse.is_some_and(|(x, y)| self.sidebar().contains(x, y)) {
+            let before = self.side_scroll;
+            self.side_scroll = (self.side_scroll + lines * 34.0).clamp(0.0, self.side_max_scroll());
+            return before != self.side_scroll;
         }
         let before = self.scroll;
         self.scroll += lines * ROW_H;
@@ -728,9 +1218,36 @@ impl View {
         if let Some(d) = &mut self.dialog {
             return Self::dialog_action(d.key(key));
         }
+        if let Some(p) = &mut self.panel {
+            let ev = p.sheet_mut().key(key);
+            return self.panel_event(ev);
+        }
         if let Some(p) = &mut self.page {
             let action = p.key(key);
             return self.page_action(action);
+        }
+        if self.search_focus {
+            match key {
+                Key::Backspace => {
+                    self.search.pop();
+                    self.rebuild_order();
+                    return Action::Redraw;
+                }
+                Key::Escape => {
+                    self.search.clear();
+                    self.search_focus = false;
+                    self.rebuild_order();
+                    return Action::Redraw;
+                }
+                Key::Enter | Key::Tab => {
+                    self.search_focus = false;
+                    return Action::Redraw;
+                }
+                _ => {}
+            }
+        }
+        if key == Key::Enter {
+            return if self.open_details() { Action::Redraw } else { Action::None };
         }
         let n = self.order.len();
         if n == 0 {
@@ -753,7 +1270,7 @@ impl View {
             Key::PageDown => current.map_or(n - 1, |c| (c + page).min(n - 1)),
             Key::Home => 0,
             Key::End => n - 1,
-            Key::Enter | Key::Backspace => return Action::None,
+            Key::Enter | Key::Backspace | Key::Tab => return Action::None,
         };
         match (mods.shift, current) {
             (true, Some(c)) => {
@@ -772,8 +1289,9 @@ impl View {
         Action::Redraw
     }
 
-    fn button_enabled(&self, i: usize) -> bool {
-        !BUTTONS[i].per_torrent || !self.selected.is_empty()
+    fn tool_enabled(&self, tool: Tool) -> bool {
+        let per_torrent = TOOLS.iter().chain(&TOOLS_RIGHT).any(|s| s.tool == tool && s.per_torrent);
+        !per_torrent || !self.selected.is_empty()
     }
 
     // ---- painting --------------------------------------------------------
@@ -793,12 +1311,31 @@ impl View {
 
     pub fn scene(&self) -> Scene {
         let mut s = self.base_scene();
+        let mut layer = Scene::new(Rgba::TRANSPARENT);
         if let Some(d) = &self.dialog {
-            let mut layer = Scene::new(Rgba::TRANSPARENT);
             d.paint(&mut layer, &self.theme, self.width, self.height, self.mouse);
-            s.overlay = Some(Box::new(layer));
+        } else if let Some(p) = &self.panel {
+            p.sheet().paint(&mut layer, &self.theme, self.width, self.height, self.mouse);
+        } else {
+            return s;
         }
+        // The notification stays readable above the dimmed window.
+        if self.toast.is_some() {
+            let bar = self.status_bar();
+            layer.fill(Rect::new(0.0, bar.y, bar.w * 0.62, bar.h), self.theme.panel, 0.0);
+            self.paint_toast(&mut layer);
+        }
+        s.overlay = Some(Box::new(layer));
         s
+    }
+
+    fn paint_toast(&self, s: &mut Scene) {
+        let Some((text, ok, _)) = &self.toast else { return };
+        let th = &self.theme;
+        let bar = self.status_bar();
+        let dot = Rect::new(16.0, bar.y + bar.h / 2.0 - 4.0, 8.0, 8.0);
+        s.fill(dot, if *ok { th.green } else { th.red }, 4.0);
+        s.text(text.clone(), Rect::new(32.0, bar.y, bar.w * 0.62 - 40.0, bar.h), TEXT_SMALL, th.text, Font::Regular, Align::Left);
     }
 
     fn base_scene(&self) -> Scene {
@@ -811,7 +1348,7 @@ impl View {
             return s;
         }
         // Nothing underneath a dialog reacts to the pointer.
-        let hover = self.mouse.filter(|_| self.dialog.is_none()).map_or(Hit::None, |(x, y)| self.hit(x, y));
+        let hover = self.mouse.filter(|_| self.dialog.is_none() && self.panel.is_none()).map_or(Hit::None, |(x, y)| self.hit(x, y));
         self.paint_rows(&mut s, hover);
         self.paint_header(&mut s, hover);
         self.paint_sidebar(&mut s, hover);
@@ -827,6 +1364,8 @@ impl View {
         if self.order.is_empty() {
             let (title, hint) = if self.data.is_empty() {
                 ("No torrents yet", "Drop a .torrent file here, or press Ctrl+V to paste a magnet link")
+            } else if !self.search.trim().is_empty() {
+                ("Nothing found", "No torrent's name contains what you searched for")
             } else {
                 ("Nothing here", "No torrents match this filter")
             };
@@ -849,30 +1388,29 @@ impl View {
             }
 
             let color = self.state_color(t);
-            let cells = row_cells(t);
-            for (c, text) in cells.into_iter().enumerate() {
+            for (c, col) in COLS.iter().enumerate() {
                 let (x, w) = cols[c];
                 if w <= 0.0 {
                     continue;
                 }
-                let cell = Rect::new(x + CELL_PAD, row.y, w - 2.0 * CELL_PAD, ROW_H);
-                if c == COL_PROGRESS {
-                    let bar = Rect::new(cell.x, row.y + ROW_H / 2.0 - 3.0, cell.w - 52.0, 6.0);
+                let text = self.cell(t, self.order[i], col.id);
+                let rect = Rect::new(x + CELL_PAD, row.y, w - 2.0 * CELL_PAD, ROW_H);
+                if col.id == ColId::Progress {
+                    let bar = Rect::new(rect.x, row.y + ROW_H / 2.0 - 3.0, rect.w - 52.0, 6.0);
                     s.fill(bar, th.track, 3.0);
                     let filled = bar.w * t.progress.clamp(0.0, 1.0);
                     if filled > 0.5 {
                         s.fill(Rect::new(bar.x, bar.y, filled.max(6.0), bar.h), color, 3.0);
                     }
                 }
-                let (rect, tint, font) = match c {
-                    0 => (cell, th.text, Font::Regular),
-                    COL_PROGRESS => (cell, th.text_dim, Font::Regular),
-                    COL_STATUS => (cell, color, Font::Regular),
-                    _ => (cell, th.text_dim, Font::Regular),
+                let tint = match col.id {
+                    ColId::Name => th.text,
+                    ColId::Status => color,
+                    _ => th.text_dim,
                 };
-                let align = if c == COL_PROGRESS { Align::Right } else { COLS[c].align };
+                let align = if col.id == ColId::Progress { Align::Right } else { col.align };
                 if !text.is_empty() {
-                    s.texts.push(Text { text, rect, clip: Some(list), size: TEXT, color: tint, font, align });
+                    s.texts.push(Text { text, rect, clip: Some(list), size: TEXT, color: tint, font: Font::Regular, align });
                 }
             }
         }
@@ -916,29 +1454,43 @@ impl View {
         let side = self.sidebar();
         s.fill(side, th.panel, 0.0);
         s.fill(Rect::new(side.right() - 1.0, side.y, 1.0, side.h), th.hairline, 0.0);
-        s.text(
-            "STATUS",
-            Rect::new(side.x + 20.0, side.y + 12.0, side.w - 40.0, 20.0),
-            11.0,
-            th.text_dim,
-            Font::Semibold,
-            Align::Left,
-        );
-        for (i, &(filter, label, glyph)) in FILTERS.iter().enumerate() {
-            let r = self.filter_rect(i);
-            let active = self.filter == filter;
+        let rows = self.side_rows();
+        let rects = self.side_rects(&rows);
+        for (i, (row, r)) in rows.iter().zip(rects).enumerate() {
+            if r.bottom() < side.y || r.y > side.bottom() {
+                continue;
+            }
+            let text = |s: &mut Scene, text: String, rect: Rect, size: f32, color: Rgba, font: Font, align: Align| {
+                s.texts.push(Text { text, rect, clip: Some(side), size, color, font, align });
+            };
+            let (label, glyph, active, count) = match row {
+                Side::Heading(title) => {
+                    text(s, title.to_string(), Rect::new(r.x + 12.0, r.y, r.w - 24.0, r.h), 11.0, th.text_dim, Font::Semibold, Align::Left);
+                    continue;
+                }
+                Side::Status(f) => {
+                    let (filter, label, glyph) = FILTERS[*f];
+                    (label.to_string(), glyph, self.filter == filter, self.data.iter().filter(|t| filter.matches(t)).count())
+                }
+                Side::Category(c) => {
+                    let label = if c.is_empty() { "Uncategorized".to_string() } else { c.clone() };
+                    (label, icon::FOLDER, self.category.as_ref() == Some(c), self.data.iter().filter(|t| self.in_category(t, c)).count())
+                }
+                Side::Tag(tag) => {
+                    (tag.clone(), icon::TAG, self.tag.as_ref() == Some(tag), self.data.iter().filter(|t| self.has_tag(t, tag)).count())
+                }
+            };
             if active {
                 s.fill(r, th.selection, 7.0);
-            } else if hover == Hit::Filter(i) {
+            } else if hover == Hit::Side(i) {
                 s.fill(r, th.hover, 7.0);
             }
             let color = if active { th.text } else { th.text_dim };
             let icon_color = if active { th.accent } else { th.text_dim };
-            s.text(glyph, Rect::new(r.x + 10.0, r.y, 20.0, r.h), 14.0, icon_color, Font::Icon, Align::Center);
+            text(s, glyph.to_string(), Rect::new(r.x + 10.0, r.y, 20.0, r.h), 14.0, icon_color, Font::Icon, Align::Center);
             let font = if active { Font::Semibold } else { Font::Regular };
-            s.text(label, Rect::new(r.x + 40.0, r.y, r.w - 90.0, r.h), TEXT, color, font, Align::Left);
-            let count = self.data.iter().filter(|t| filter.matches(t)).count();
-            s.text(count.to_string(), Rect::new(r.right() - 50.0, r.y, 38.0, r.h), TEXT_SMALL, th.text_dim, Font::Regular, Align::Right);
+            text(s, label, Rect::new(r.x + 40.0, r.y, r.w - 90.0, r.h), TEXT, color, font, Align::Left);
+            text(s, count.to_string(), Rect::new(r.right() - 50.0, r.y, 38.0, r.h), TEXT_SMALL, th.text_dim, Font::Regular, Align::Right);
         }
     }
 
@@ -947,12 +1499,12 @@ impl View {
         let bar = self.toolbar();
         s.fill(bar, th.panel, 0.0);
         s.fill(Rect::new(0.0, bar.bottom() - 1.0, bar.w, 1.0), th.hairline, 0.0);
-        for (i, r) in self.button_rects().into_iter().enumerate() {
-            let b = &BUTTONS[i];
-            let enabled = self.button_enabled(i);
-            let primary = i == 0;
-            let hot = enabled && hover == Hit::Button(i);
-            let down = hot && self.pressed == Hit::Button(i);
+        for (b, r, labelled) in self.tools() {
+            let enabled = self.tool_enabled(b.tool);
+            let primary = b.tool == Tool::AddTorrent;
+            let quiet = matches!(b.tool, Tool::Settings | Tool::Feeds | Tool::Labels | Tool::QueueTop | Tool::QueueBottom);
+            let hot = enabled && hover == Hit::Tool(b.tool);
+            let down = hot && self.pressed == Hit::Tool(b.tool);
             let (fill, fg) = if primary {
                 let a = if down { 200 } else if hot { 235 } else { 255 };
                 (th.accent.alpha(a), th.on_accent())
@@ -962,20 +1514,46 @@ impl View {
                 (th.hover.alpha(th.hover.3.saturating_mul(3)), th.text)
             } else if hot {
                 (th.hover.alpha(th.hover.3.saturating_mul(2)), th.text)
+            } else if quiet {
+                (Rgba::TRANSPARENT, th.text)
             } else {
                 (th.hover, th.text)
             };
             s.fill(r, fill, 8.0);
-            s.text(b.icon, Rect::new(r.x + 10.0, r.y, 20.0, r.h), 14.0, fg, Font::Icon, Align::Center);
-            let font = if primary { Font::Semibold } else { Font::Regular };
-            s.text(b.label, Rect::new(r.x + 36.0, r.y, r.w - 46.0, r.h), TEXT, fg, font, Align::Left);
+            if labelled {
+                s.text(b.icon, Rect::new(r.x + 10.0, r.y, 20.0, r.h), 14.0, fg, Font::Icon, Align::Center);
+                let font = if primary { Font::Semibold } else { Font::Regular };
+                s.text(b.label, Rect::new(r.x + 36.0, r.y, r.w - 46.0, r.h), TEXT, fg, font, Align::Left);
+            } else {
+                s.text(b.icon, r, 14.0, fg, Font::Icon, Align::Center);
+            }
         }
-        let gear = self.settings_rect();
-        if hover == Hit::Settings {
-            let a = if self.pressed == Hit::Settings { 3 } else { 2 };
-            s.fill(gear, th.hover.alpha(th.hover.3.saturating_mul(a)), 8.0);
+
+        let field = self.search_rect();
+        if field.w > 0.0 {
+            let border = if self.search_focus {
+                th.accent
+            } else if hover == Hit::Search {
+                th.text_dim
+            } else {
+                th.hairline.alpha(th.hairline.3.saturating_mul(3))
+            };
+            s.stroke(field, th.track.alpha(th.track.3 / 2), 8.0, if self.search_focus { 1.5 } else { 1.0 }, border);
+            s.text(icon::SEARCH, Rect::new(field.x + 8.0, field.y, 20.0, field.h), 12.0, th.text_dim, Font::Icon, Align::Center);
+            let inner = Rect::new(field.x + 34.0, field.y, field.w - 44.0, field.h);
+            let (shown, color) = match (self.search_focus, self.search.is_empty()) {
+                (true, _) => {
+                    // Keep the caret end visible when the text overflows.
+                    let fit = ((inner.w / 7.2) as usize).saturating_sub(2).max(4);
+                    let count = self.search.chars().count();
+                    let tail: String = self.search.chars().skip(count.saturating_sub(fit)).collect();
+                    (format!("{}{tail}|", if count > fit { "…" } else { "" }), th.text)
+                }
+                (false, true) => ("Search".to_string(), th.text_dim),
+                (false, false) => (self.search.clone(), th.text),
+            };
+            s.text(shown, inner, TEXT, color, Font::Regular, Align::Left);
         }
-        s.text(icon::SETTINGS, gear, 15.0, th.text, Font::Icon, Align::Center);
     }
 
     fn paint_status_bar(&self, s: &mut Scene) {
@@ -993,7 +1571,26 @@ impl View {
             None => left.push_str("  ·  DHT off"),
         }
         left.push_str(&format!("  ·  Port {}", self.port));
-        s.text(left, Rect::new(16.0, bar.y, bar.w * 0.6, bar.h), TEXT_SMALL, th.text_dim, Font::Regular, Align::Left);
+        let alt = self.alt_rect();
+        let left_w = if alt.w > 0.0 { alt.x - 32.0 } else { bar.w * 0.6 };
+        if self.toast.is_some() {
+            self.paint_toast(s);
+        } else {
+            s.text(left, Rect::new(16.0, bar.y, left_w, bar.h), TEXT_SMALL, th.text_dim, Font::Regular, Align::Left);
+        }
+
+        if alt.w > 0.0 {
+            let on = self.config.speed.use_alt_limits;
+            let hot = self.mouse.is_some_and(|(x, y)| alt.contains(x, y)) && self.dialog.is_none() && self.panel.is_none();
+            let (edge, ink) = match (on, hot) {
+                (true, _) => (th.amber, th.amber),
+                (false, true) => (th.text_dim, th.text),
+                (false, false) => (th.hairline.alpha(th.hairline.3.saturating_mul(3)), th.text_dim),
+            };
+            s.stroke(alt, if hot { th.hover } else { Rgba::TRANSPARENT }, 11.0, 1.0, edge);
+            let label = if on { "Alternative limits on" } else { "Alternative limits off" };
+            s.text(label, alt, TEXT_SMALL, ink, Font::Regular, Align::Center);
+        }
 
         let down: u64 = self.data.iter().map(|t| t.down_rate).sum();
         let up: u64 = self.data.iter().map(|t| t.up_rate).sum();
@@ -1061,7 +1658,7 @@ mod tests {
         let row = |i: usize| (SIDEBAR_W + 50.0, TOOLBAR_H + HEADER_H + ROW_H * i as f32 + 5.0);
         let none = Modifiers::default();
         // Per-torrent buttons do nothing without a selection.
-        let pause = v.button_rects()[3];
+        let pause = v.tool_rect(Tool::Pause);
         assert_eq!(click(&mut v, pause.x + 5.0, pause.y + 5.0, none), Action::Redraw);
 
         click(&mut v, row(0).0, row(0).1, none);
@@ -1086,16 +1683,18 @@ mod tests {
     fn filter_sort_and_scene() {
         let mut v = view();
         let none = Modifiers::default();
-        // Sort by name: click the first header.
+        // Sort by name: click its header.
         let h = v.header();
-        click(&mut v, h.x + 20.0, h.y + 5.0, none);
+        let name_x = v.columns()[COL_NAME].0 + 20.0;
+        click(&mut v, name_x, h.y + 5.0, none);
         let names: Vec<_> = v.order.iter().map(|&i| v.data[i].name.clone()).collect();
         assert_eq!(names, ["torrent 1", "torrent 2", "torrent 3"]);
-        click(&mut v, h.x + 20.0, h.y + 5.0, none);
+        click(&mut v, name_x, h.y + 5.0, none);
         assert_eq!(v.data[v.order[0]].name, "torrent 3");
 
-        // Filter to seeding.
-        let f = v.filter_rect(2);
+        // Filter to seeding: the third status line, below the heading.
+        let rows = v.side_rows();
+        let f = v.side_rects(&rows)[3];
         click(&mut v, f.x + 5.0, f.y + 5.0, none);
         assert_eq!(v.order.len(), 1);
         let scene = v.scene();
@@ -1105,6 +1704,104 @@ mod tests {
         // Keyboard navigation works on the filtered list.
         assert_eq!(v.key(Key::Down, none), Action::Redraw);
         assert_eq!(v.selected(), vec![[1; 20]]);
+    }
+
+    #[test]
+    fn labels_search_and_toolbar() {
+        let mut v = view();
+        v.resize(1500.0, 700.0);
+        let none = Modifiers::default();
+        let labels = HashMap::from([
+            ([3; 20], Labels { category: "movies".into(), tags: vec!["hd".into()] }),
+            ([1; 20], Labels { category: String::new(), tags: vec!["hd".into(), "old".into()] }),
+        ]);
+        assert!(v.set_labels(labels.clone(), vec!["movies".into()], vec!["hd".into(), "old".into()]));
+        assert!(!v.set_labels(labels, vec!["movies".into()], vec!["hd".into(), "old".into()]));
+        let scene = v.scene();
+        for word in ["CATEGORIES", "movies", "Uncategorized", "TAGS", "hd, old", "3 (1)"] {
+            assert!(scene.texts.iter().any(|t| t.text == word), "{word} is not shown");
+        }
+
+        // Clicking a category filters to it; clicking it again shows everything.
+        let side = |v: &View, want: Side| {
+            let rows = v.side_rows();
+            let i = rows.iter().position(|r| *r == want).unwrap();
+            v.side_rects(&rows)[i]
+        };
+        let movies = side(&v, Side::Category("movies".into()));
+        click(&mut v, movies.x + 5.0, movies.y + 5.0, none);
+        assert_eq!(v.order.len(), 1);
+        click(&mut v, movies.x + 5.0, movies.y + 5.0, none);
+        let old = side(&v, Side::Tag("old".into()));
+        click(&mut v, old.x + 5.0, old.y + 5.0, none);
+        assert_eq!(v.data[v.order[0]].info_hash, [1; 20]);
+        click(&mut v, old.x + 5.0, old.y + 5.0, none);
+        assert_eq!(v.order.len(), 3);
+
+        // Typing in the search field narrows the list; Escape clears it.
+        let field = v.search_rect();
+        assert!(field.w > 0.0);
+        assert!(!v.wants_text());
+        click(&mut v, field.x + 40.0, field.y + 5.0, none);
+        assert!(v.wants_text());
+        assert!(v.text_input("ENT 2"));
+        assert_eq!(v.order.len(), 1);
+        assert_eq!(v.key(Key::Escape, none), Action::Redraw);
+        assert_eq!(v.order.len(), 3);
+        assert!(!v.wants_text());
+
+        // The alternative limits switch asks the shell to flip the setting.
+        let alt = v.alt_rect();
+        assert_eq!(
+            click(&mut v, alt.x + 5.0, alt.y + 5.0, none),
+            Action::Set { key: "speed.use_alt_limits", value: "true".into() }
+        );
+
+        // A narrow window keeps every button, without labels.
+        v.resize(760.0, 440.0);
+        let tools = v.tools();
+        assert_eq!(tools.len(), TOOLS.len() + TOOLS_RIGHT.len());
+        assert!(tools.iter().all(|(_, r, _)| r.x >= 0.0 && r.right() <= 760.0));
+        assert!(tools.windows(2).all(|w| w[0].1.right() <= w[1].1.x));
+    }
+
+    #[test]
+    fn panels_ask_and_answer() {
+        let mut v = view();
+        let none = Modifiers::default();
+        // Details needs a selection.
+        assert_eq!(v.key(Key::Enter, none), Action::None);
+        v.key(Key::Down, none);
+        assert_eq!(v.key(Key::Enter, none), Action::Redraw);
+        assert!(v.panel_open());
+        let asked = v.take_requests();
+        assert_eq!(asked.iter().map(|r| r.method).collect::<Vec<_>>(), ["torrents.get", "torrents.files"]);
+        assert!(v.take_requests().is_empty());
+        v.response(Tag::Torrent, Ok(serde_json::json!({ "hash": asked[0].params["hash"], "name": "torrent 3", "state": "downloading", "size_bytes": 3000 })));
+        assert!(v.scene().overlay.is_some_and(|o| o.texts.iter().any(|t| t.text == "Info-hash")));
+
+        // A change that fails is reported and the panel reloads.
+        v.response(Tag::Done { toast: None, close: false }, Err("no such folder".into()));
+        assert!(v.scene().overlay.is_some_and(|o| o.texts.iter().any(|t| t.text == "no such folder")));
+        assert_eq!(v.take_requests()[0].method, "torrents.get");
+        // The notification goes away by itself.
+        assert!((0..TOAST_TICKS).any(|_| v.tick()));
+        assert!(!v.scene().overlay.is_some_and(|o| o.texts.iter().any(|t| t.text == "no such folder")));
+
+        // A change that closes the panel says so in the status bar.
+        v.response(Tag::Done { toast: Some("Checking the files again".into()), close: true }, Ok(Value::Null));
+        assert!(!v.panel_open());
+        assert!(v.scene().texts.iter().any(|t| t.text == "Checking the files again"));
+
+        // Escape closes a panel; a torrent that is gone closes its details.
+        v.take_requests();
+        v.open_labels();
+        assert_eq!(v.take_requests().len(), 2);
+        assert_eq!(v.key(Key::Escape, none), Action::Redraw);
+        assert!(!v.panel_open());
+        v.open_details();
+        v.response(Tag::Torrent, Err("no torrent with hash".into()));
+        assert!(!v.panel_open());
     }
 
     #[test]

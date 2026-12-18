@@ -4,13 +4,16 @@
 //!
 //! It is drawn as an overlay inside the GPU view, so every platform gets
 //! the same dialog; only the folder picker behind "Browse" is native.
+//! The save path, category and tags are text fields: click one to edit it.
 
 use crate::format_size;
 use crate::scene::{Align, Font, Rect, Rgba, Scene, Text};
 use crate::view::{Key, Theme};
 
 const PANEL_W: f32 = 720.0;
-const PANEL_H: f32 = 580.0;
+const PANEL_H: f32 = 640.0;
+/// Rough advance of one character at 13 px, for fitting text being edited.
+const CHAR_W: f32 = 7.2;
 const PAD: f32 = 24.0;
 const ROW_H: f32 = 30.0;
 const FIELD_H: f32 = 32.0;
@@ -47,9 +50,18 @@ pub enum DialogAction {
     Confirm,
 }
 
+/// The text fields of the dialog.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Slot {
+    Save,
+    Category,
+    Tags,
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Hit {
     None,
+    Field(Slot),
     Browse,
     All,
     NoneOfThem,
@@ -65,21 +77,61 @@ pub struct AddDialog {
     pub kind: DialogKind,
     pub name: String,
     pub save_dir: String,
+    /// The category to put the torrent in; empty for none.
+    pub category: String,
+    /// Tags for the torrent, separated by commas.
+    pub tags: String,
     pub files: Vec<DialogFile>,
     /// Start downloading once added.
     pub start: bool,
     /// First visible file row.
     scroll: usize,
     pressed: Hit,
+    /// The field being typed into.
+    edit: Option<Slot>,
 }
 
 impl AddDialog {
     pub fn new(kind: DialogKind, name: String, save_dir: String, files: Vec<DialogFile>, start: bool) -> AddDialog {
-        AddDialog { kind, name, save_dir, files, start, scroll: 0, pressed: Hit::None }
+        AddDialog {
+            kind,
+            name,
+            save_dir,
+            category: String::new(),
+            tags: String::new(),
+            files,
+            start,
+            scroll: 0,
+            pressed: Hit::None,
+            edit: None,
+        }
     }
 
     pub fn set_save_dir(&mut self, dir: String) {
         self.save_dir = dir;
+        self.edit = None;
+    }
+
+    /// Whether typed characters belong to one of the fields right now.
+    pub fn editing(&self) -> bool {
+        self.edit.is_some()
+    }
+
+    fn slot_mut(&mut self, slot: Slot) -> &mut String {
+        match slot {
+            Slot::Save => &mut self.save_dir,
+            Slot::Category => &mut self.category,
+            Slot::Tags => &mut self.tags,
+        }
+    }
+
+    /// Typed or pasted text for the field being edited.
+    pub fn text_input(&mut self, text: &str) -> bool {
+        let Some(slot) = self.edit else { return false };
+        let field = self.slot_mut(slot);
+        let before = field.len();
+        field.extend(text.chars().filter(|c| !c.is_control()).take(1024));
+        field.len() != before
     }
 
     /// Per file: true if it is excluded from the download.
@@ -113,9 +165,26 @@ impl AddDialog {
         Rect::new(p.right() - PAD - 88.0, p.y + 96.0, 88.0, FIELD_H)
     }
 
+    fn category_field(&self, p: Rect) -> Rect {
+        Rect::new(p.x + PAD, p.y + 160.0, (p.w - 2.0 * PAD - 12.0) / 2.0, FIELD_H)
+    }
+
+    fn tags_field(&self, p: Rect) -> Rect {
+        let w = (p.w - 2.0 * PAD - 12.0) / 2.0;
+        Rect::new(p.x + PAD + w + 12.0, p.y + 160.0, w, FIELD_H)
+    }
+
+    fn slot_rect(&self, p: Rect, slot: Slot) -> Rect {
+        match slot {
+            Slot::Save => self.save_field(p),
+            Slot::Category => self.category_field(p),
+            Slot::Tags => self.tags_field(p),
+        }
+    }
+
     /// Top of the files section.
     fn files_top(&self, p: Rect) -> f32 {
-        p.y + if self.kind == DialogKind::Add { 146.0 } else { 70.0 }
+        p.y + if self.kind == DialogKind::Add { 210.0 } else { 70.0 }
     }
 
     fn list(&self, p: Rect) -> Rect {
@@ -160,6 +229,11 @@ impl AddDialog {
             if self.browse(p).contains(x, y) {
                 return Hit::Browse;
             }
+            for slot in [Slot::Save, Slot::Category, Slot::Tags] {
+                if self.slot_rect(p, slot).contains(x, y) {
+                    return Hit::Field(slot);
+                }
+            }
             // The label next to the switch toggles it too.
             let toggle = self.start_toggle(p);
             if Rect::new(toggle.x, toggle.y, 190.0, toggle.h).contains(x, y) {
@@ -195,6 +269,8 @@ impl AddDialog {
 
     pub fn mouse_down(&mut self, w: f32, h: f32, x: f32, y: f32) -> DialogAction {
         self.pressed = self.hit(w, h, x, y);
+        // Clicking a field edits it; clicking anywhere else ends the edit.
+        self.edit = if let Hit::Field(slot) = self.pressed { Some(slot) } else { None };
         DialogAction::Redraw
     }
 
@@ -233,6 +309,23 @@ impl AddDialog {
     }
 
     pub fn key(&mut self, key: Key) -> DialogAction {
+        if let Some(slot) = self.edit {
+            match key {
+                Key::Backspace => {
+                    self.slot_mut(slot).pop();
+                }
+                Key::Tab => {
+                    self.edit = Some(match slot {
+                        Slot::Save => Slot::Category,
+                        Slot::Category => Slot::Tags,
+                        Slot::Tags => Slot::Save,
+                    });
+                }
+                Key::Enter | Key::Escape => self.edit = None,
+                _ => return DialogAction::None,
+            }
+            return DialogAction::Redraw;
+        }
         match key {
             Key::Escape => DialogAction::Cancel,
             Key::Enter if self.can_confirm() => DialogAction::Confirm,
@@ -261,9 +354,37 @@ impl AddDialog {
 
         if self.kind == DialogKind::Add {
             s.text("SAVE TO", Rect::new(p.x + PAD, p.y + 74.0, 200.0, 18.0), 11.0, th.text_dim, Font::Semibold, Align::Left);
-            let field = self.save_field(p);
-            s.stroke(field, th.track.alpha(th.track.3 / 2), 7.0, 1.0, th.hairline.alpha(th.hairline.3.saturating_mul(3)));
-            s.text(self.save_dir.clone(), field.inset(10.0, 0.0), TEXT, th.text, Font::Regular, Align::Left);
+            let category = self.category_field(p);
+            let tags = self.tags_field(p);
+            s.text("CATEGORY", Rect::new(category.x, p.y + 138.0, category.w, 18.0), 11.0, th.text_dim, Font::Semibold, Align::Left);
+            s.text("TAGS (COMMA-SEPARATED)", Rect::new(tags.x, p.y + 138.0, tags.w, 18.0), 11.0, th.text_dim, Font::Semibold, Align::Left);
+            for (slot, value, placeholder) in
+                [(Slot::Save, &self.save_dir, "Default save path"), (Slot::Category, &self.category, "None"), (Slot::Tags, &self.tags, "None")]
+            {
+                let field = self.slot_rect(p, slot);
+                let editing = self.edit == Some(slot);
+                let border = if editing {
+                    th.accent
+                } else if hover == Hit::Field(slot) {
+                    th.text_dim
+                } else {
+                    th.hairline.alpha(th.hairline.3.saturating_mul(3))
+                };
+                s.stroke(field, th.track.alpha(th.track.3 / 2), 7.0, if editing { 1.5 } else { 1.0 }, border);
+                let inner = field.inset(10.0, 0.0);
+                let (shown, color) = if editing {
+                    // Keep the caret end visible when the text overflows.
+                    let fit = ((inner.w / CHAR_W) as usize).saturating_sub(2).max(4);
+                    let count = value.chars().count();
+                    let tail: String = value.chars().skip(count.saturating_sub(fit)).collect();
+                    (format!("{}{tail}|", if count > fit { "…" } else { "" }), th.text)
+                } else if value.is_empty() {
+                    (placeholder.to_string(), th.text_dim)
+                } else {
+                    (value.clone(), th.text)
+                };
+                s.text(shown, inner, TEXT, color, Font::Regular, Align::Left);
+            }
             let browse = self.browse(p);
             s.fill(browse, soft(hover == Hit::Browse), 7.0);
             s.text(icon::FOLDER, Rect::new(browse.x + 8.0, browse.y, 18.0, browse.h), 12.0, th.text, Font::Icon, Align::Center);
@@ -311,7 +432,7 @@ impl AddDialog {
                 let boxr = Rect::new(r.x + 12.0, r.y + 7.0, 16.0, 16.0);
                 if f.wanted {
                     s.fill(boxr, th.accent, 4.0);
-                    s.text(icon::CHECK, boxr, 10.0, Rgba::hex(0xFFFFFF), Font::Icon, Align::Center);
+                    s.text(icon::CHECK, boxr, 10.0, th.on_accent(), Font::Icon, Align::Center);
                 } else {
                     s.stroke(boxr, Rgba::TRANSPARENT, 4.0, 1.5, th.text_dim);
                 }
@@ -399,6 +520,31 @@ mod tests {
         assert_eq!(click(&mut d, |d, p| d.confirm_button(p)), DialogAction::Confirm);
         assert_eq!(click(&mut d, |d, p| d.cancel_button(p)), DialogAction::Cancel);
         assert_eq!(d.key(Key::Escape), DialogAction::Cancel);
+    }
+
+    #[test]
+    fn category_tags_and_save_path_are_typed() {
+        let mut d = dialog(3);
+        assert!(!d.text_input("ignored"));
+        click(&mut d, |d, p| d.category_field(p));
+        assert!(d.editing());
+        assert!(d.text_input("movies"));
+        // Tab moves on; Enter ends the edit instead of adding the torrent.
+        assert_eq!(d.key(Key::Tab), DialogAction::Redraw);
+        d.text_input("hd, new");
+        d.key(Key::Backspace);
+        assert_eq!(d.key(Key::Enter), DialogAction::Redraw);
+        assert!(!d.editing());
+        assert_eq!((d.category.as_str(), d.tags.as_str()), ("movies", "hd, ne"));
+
+        click(&mut d, |d, p| d.save_field(p));
+        d.text_input("\\sub");
+        assert_eq!(d.save_dir, "D:\\dl\\sub");
+        // Clicking elsewhere ends the edit; a picked folder replaces the text.
+        click(&mut d, |d, p| d.list(p));
+        assert!(!d.editing());
+        d.set_save_dir("E:\\media".into());
+        assert_eq!(d.save_dir, "E:\\media");
     }
 
     #[test]

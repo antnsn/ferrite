@@ -6,7 +6,19 @@ use std::time::Duration;
 
 use ferrite_engine::{TorrentState, TorrentStatus};
 use ferrite_render::Canvas;
-use ferrite_ui::view::{Modifiers, MouseButton, Theme, View};
+use ferrite_ui::panels::Tag;
+use ferrite_ui::view::{Key, Labels, Modifiers, MouseButton, Theme, View};
+use serde_json::json;
+
+/// Categories and tags for the sample torrents.
+fn label(view: &mut View) {
+    let rows = [(0u8, "linux", vec!["iso", "lts"]), (1, "linux", vec!["iso"]), (2, "linux", vec![]), (5, "movies", vec!["4k"]), (7, "", vec!["arm"])];
+    let labels = rows
+        .into_iter()
+        .map(|(i, category, tags)| ([i; 20], Labels { category: category.into(), tags: tags.into_iter().map(String::from).collect() }))
+        .collect();
+    view.set_labels(labels, vec!["linux".into(), "movies".into()], vec!["4k".into(), "arm".into(), "iso".into(), "lts".into()]);
+}
 
 fn sample() -> Vec<TorrentStatus> {
     let gib = 1u64 << 30;
@@ -35,7 +47,7 @@ fn sample() -> Vec<TorrentStatus> {
             down_rate: down,
             up_rate: up,
             downloaded: 0,
-            uploaded: 0,
+            uploaded: if state == TorrentState::Seeding { size * 23 / 10 } else { (size as f64 * progress as f64 * 0.4) as u64 },
             peers,
             seeds,
             eta: (down > 0).then(|| Duration::from_secs(((size as f64 * (1.0 - progress as f64)) / down as f64) as u64)),
@@ -50,7 +62,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let out = PathBuf::from(args.next().unwrap_or_else(|| ".".into()));
     let scale: f32 = args.next().and_then(|s| s.parse().ok()).unwrap_or(1.0);
-    let (w, h) = (1180.0f32, 600.0f32);
+    let (w, h) = (1440.0f32, 760.0f32);
     let mut canvas = Canvas::offscreen((w * scale) as u32, (h * scale) as u32).expect("no GPU adapter");
 
     for (name, theme, data) in [
@@ -63,6 +75,7 @@ fn main() {
         let populated = !data.is_empty();
         view.set_data(data, Some(312), 13003);
         if populated {
+            label(&mut view);
             // Select the first row and hover the third.
             view.mouse_down(400.0, 100.0, MouseButton::Left, Modifiers::default(), false);
             view.mouse_up(400.0, 100.0);
@@ -90,6 +103,82 @@ fn main() {
         println!("{}", path.display());
     }
 
+    // The panels over the list.
+    for (name, theme) in [("details", Theme::dark()), ("labels", Theme::light()), ("feeds", Theme::dark()), ("found", Theme::dark())] {
+        let mut view = View::new(theme);
+        view.resize(w, h);
+        view.set_data(sample(), Some(312), 13003);
+        label(&mut view);
+        match name {
+            "details" | "found" => {
+                view.key(Key::Down, Modifiers::default());
+                view.key(Key::Down, Modifiers::default());
+                view.open_details();
+                view.response(Tag::Torrent, Ok(json!({
+                    "hash": "0101010101010101010101010101010101010101", "name": "debian-13.8.0-amd64-netinst.iso", "state": "seeding",
+                    "size_bytes": 758u64 << 20, "completed_bytes": 758u64 << 20, "uploaded_bytes": 1743u64 << 20, "peers": 12, "seeds": 0,
+                    "save_path": r"D:\Downloads\linux", "category": "linux", "tags": ["iso"], "download_limit": 0, "upload_limit": 512,
+                    "ratio_limit": 3.0, "seed_minutes": null, "cross_seed_of": null, "download_path": null, "download_rate": 0, "error": null,
+                })));
+                view.response(Tag::Files, Ok(json!([
+                    { "index": 0, "path": "debian-13.8.0/debian-13.8.0-amd64-netinst.iso", "size_bytes": 757u64 << 20, "download": true },
+                    { "index": 1, "path": "debian-13.8.0/SHA256SUMS", "size_bytes": 1432, "download": true },
+                    { "index": 2, "path": "debian-13.8.0/SHA256SUMS.sign", "size_bytes": 833, "download": false },
+                ])));
+                if name == "found" {
+                    view.response(Tag::Found, Ok(json!({ "name": "debian-13.8.0-amd64-netinst.iso", "added": 1, "results": [
+                        { "title": "debian-13.8.0-amd64-netinst", "indexer": "Example Tracker", "added": true },
+                        { "title": "Debian 13.8 netinst amd64", "indexer": "Another Indexer", "skipped": "the files differ in size" },
+                        { "title": "", "indexer": "Slow Indexer", "error": "the server did not answer in time" },
+                    ] })));
+                    view.toast("Added 1 cross-seed", true);
+                }
+            }
+            "labels" => {
+                view.open_labels();
+                view.response(Tag::Categories, Ok(json!([
+                    { "name": "linux", "save_path": r"D:\Downloads\linux", "ratio_limit": 3.0, "seed_minutes": null },
+                    { "name": "movies", "save_path": "", "ratio_limit": null, "seed_minutes": -1 },
+                ])));
+                view.response(Tag::Tags, Ok(json!(["4k", "arm", "iso", "lts"])));
+            }
+            _ => {
+                view.open_feeds();
+                view.response(Tag::Rss, Ok(json!({
+                    "feeds": [
+                        { "url": "https://example.org/open-movies.xml", "name": "Open movies", "fetched": 1, "error": null, "items": [
+                            { "id": "1", "title": "Big.Buck.Bunny.2008.1080p.WEB.x264-DEMO", "added": "x", "error": null },
+                            { "id": "2", "title": "Sintel.2010.2160p.WEB.x265-DEMO", "added": null, "error": null },
+                            { "id": "3", "title": "Tears.of.Steel.2012.1080p.WEB.x264-DEMO", "added": null, "error": "HTTP 404" },
+                        ] },
+                        { "url": "https://example.org/broken.xml", "name": "Broken feed", "fetched": 1, "error": "could not connect to the server", "items": [] },
+                    ],
+                    "rules": [{ "name": "Movies in 1080p", "enabled": true, "must_contain": "1080p", "must_not_contain": "cam | x265", "category": "movies", "tags": ["rss"] }],
+                })));
+            }
+        }
+        view.take_requests();
+        view.mouse_move(700.0, 400.0);
+        let path = out.join(format!("ferrite-{name}.png"));
+        canvas.snapshot(&view.scene(), scale, &path).expect("snapshot failed");
+        println!("{}", path.display());
+    }
+
+    // The window at its smallest, with a search under way.
+    {
+        let mut view = View::new(Theme::dark());
+        view.resize(w, h);
+        view.set_data(sample(), Some(312), 13003);
+        label(&mut view);
+        view.resize(760.0, 440.0);
+        view.focus_search();
+        view.text_input("iso");
+        let mut small = Canvas::offscreen((760.0 * scale) as u32, (440.0 * scale) as u32).expect("no GPU adapter");
+        let path = out.join("ferrite-small.png");
+        small.snapshot(&view.scene(), scale, &path).expect("snapshot failed");
+        println!("{}", path.display());
+    }
+
     // The settings page: one shot per section, alternating themes.
     for section in 0..10 {
         let theme = if section == 5 { Theme::light() } else { Theme::dark() };
@@ -103,9 +192,10 @@ fn main() {
         view.mouse_down(nav.0, nav.1, MouseButton::Left, Modifiers::default(), false);
         view.mouse_up(nav.0, nav.1);
         if section == 3 {
-            // Start editing the first field.
-            view.mouse_down(940.0, 52.0 + 64.0 + 33.0, MouseButton::Left, Modifiers::default(), false);
-            view.mouse_up(940.0, 52.0 + 64.0 + 33.0);
+            // Start editing the first field: its box ends at the right edge of the content.
+            let field = 200.0 + 28.0 + 780.0 - 52.0 - 55.0;
+            view.mouse_down(field, 52.0 + 64.0 + 33.0, MouseButton::Left, Modifiers::default(), false);
+            view.mouse_up(field, 52.0 + 64.0 + 33.0);
             view.text_input("2048");
         }
         let path = out.join(format!("ferrite-settings-{section}.png"));

@@ -17,6 +17,7 @@ ferrite-api.workspace = true
 ferrite-ui.workspace = true
 ferrite-render.workspace = true
 raw-window-handle = "0.6"
+serde_json = "1"
 tokio.workspace = true
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",

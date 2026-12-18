@@ -3,8 +3,10 @@
 //! per-OS apps only host the GPU surface and provide native chrome.
 
 pub mod dialog;
+pub mod panels;
 pub mod scene;
 pub mod settings;
+pub mod sheet;
 pub mod view;
 
 use std::time::Duration;
