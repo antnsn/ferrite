@@ -1,7 +1,7 @@
 # Design
 
-One design for every Ferrite front end: the web interface, the Windows app,
-and the macOS and Linux apps to come. A screen built on any of them should
+One design for every Ferrite front end: the web interface, the Windows and
+macOS apps, and the Linux app to come. A screen built on any of them should
 be recognisably the same product. This file is the reference; when a front
 end and this file disagree, fix one of them in the same change.
 
@@ -68,7 +68,8 @@ colour.
 ### Type
 
 One family: the system UI font (Segoe UI Variable on Windows, San Francisco
-on macOS, the desktop's UI font on Linux). No bundled text fonts.
+on macOS, the desktop's UI font on Linux). No bundled text fonts. The macOS
+app draws Helvetica Neue for now, see [SHELLS.md](SHELLS.md).
 
 | Token | Size | Used for |
 | --- | --- | --- |

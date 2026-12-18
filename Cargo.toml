@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/bencode", "crates/engine", "crates/config", "crates/api", "crates/ui", "crates/render", "apps/cli",
-    "apps/daemon", "apps/windows"]
+    "apps/daemon", "apps/windows", "apps/macos"]
 
 [workspace.package]
 version = "0.1.0"

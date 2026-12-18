@@ -16,13 +16,14 @@ cargo build --release                 # everything
 cargo test --workspace                # all tests, about 15 seconds
 ```
 
-The whole workspace builds on Windows, Linux and macOS. The desktop app
-(`apps/windows`) is a stub elsewhere until those shells exist; the daemon and
+The whole workspace builds on Windows, Linux and macOS. The desktop apps
+(`apps/windows`, `apps/macos`) are stubs on the other systems; the daemon and
 CLI are real everywhere.
 
 | To run | Command |
 | --- | --- |
 | Desktop app (Windows) | `cargo run --release -p ferrite-windows` |
+| Desktop app (macOS) | `cargo run --release -p ferrite-macos`, or `apps/macos/bundle.sh` for `Ferrite.app` |
 | Daemon + web interface | `cargo run --release -p ferrite-daemon`, then open <http://127.0.0.1:13005> |
 | Download in a terminal | `cargo run --release -p ferrite-cli -- <file.torrent or magnet link> --dir <folder>` |
 | Loopback throughput test | `cargo run --release -p ferrite-cli -- bench 1024` |

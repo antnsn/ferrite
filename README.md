@@ -13,7 +13,7 @@ yet have everything a mature client has; see [Status](#status).
 
 | Program | What it is |
 | --- | --- |
-| `ferrite` | Desktop app (Windows for now): native window, content drawn with wgpu |
+| `ferrite` | Desktop app for Windows and macOS: native window, content drawn with wgpu |
 | `ferrite-daemon` | Headless: engine + web interface, for servers and containers |
 | `ferrite-cli` | Download from a terminal, create torrents, control a running Ferrite, MCP server |
 
@@ -101,7 +101,8 @@ Rust 1.87 or newer, and nothing else: no system libraries, no C toolchain
 beyond what Rust itself needs.
 
 ```sh
-cargo build --release                                      # everything (the desktop app needs Windows)
+cargo build --release                                      # everything (the desktop app is for Windows and macOS)
+apps/macos/bundle.sh                                       # macOS: Ferrite.app, in target/release
 cargo build --release -p ferrite-daemon -p ferrite-cli     # headless programs, any platform
 cargo test --workspace
 ```
@@ -149,10 +150,12 @@ that would let them run programs or widen their own access.
 
 ## Status
 
-Wanted next: a macOS app and a Linux app. [docs/SHELLS.md](docs/SHELLS.md)
-is the guide for both.
+Wanted next: a Linux app. [docs/SHELLS.md](docs/SHELLS.md) is the guide.
 
-Not there yet: desktop apps for macOS and Linux, SOCKS5 for UDP (the DHT,
+The macOS app is new. `apps/macos/bundle.sh` builds and signs it for the Mac
+it is built on; there is no notarized download yet.
+
+Not there yet: a desktop app for Linux, SOCKS5 for UDP (the DHT,
 UDP trackers and µTP do not go through a proxy; `proxy.only` switches them
 off instead), and µTP hole punching.
 
