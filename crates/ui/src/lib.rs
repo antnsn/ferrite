@@ -21,7 +21,13 @@ pub fn format_size(bytes: u64) -> String {
         v /= 1024.0;
         unit += 1;
     }
-    if unit == 0 { format!("{bytes} B") } else { format!("{v:.1} {}", UNITS[unit]) }
+    // Three significant digits, as in the web interface.
+    match unit {
+        0 => format!("{bytes} B"),
+        _ if v >= 100.0 => format!("{v:.0} {}", UNITS[unit]),
+        _ if v >= 10.0 => format!("{v:.1} {}", UNITS[unit]),
+        _ => format!("{v:.2} {}", UNITS[unit]),
+    }
 }
 
 pub fn format_rate(bytes_per_sec: u64) -> String {
@@ -94,8 +100,10 @@ mod tests {
     fn formatting() {
         assert_eq!(format_size(0), "0 B");
         assert_eq!(format_size(1023), "1023 B");
-        assert_eq!(format_size(1536), "1.5 KiB");
-        assert_eq!(format_size(3 * 1024 * 1024 * 1024), "3.0 GiB");
+        assert_eq!(format_size(1536), "1.50 KiB");
+        assert_eq!(format_size(3 * 1024 * 1024 * 1024), "3.00 GiB");
+        assert_eq!(format_size(82 * 1024 * 1024), "82.0 MiB");
+        assert_eq!(format_size(758 * 1024 * 1024), "758 MiB");
         assert_eq!(format_rate(0), "");
         assert_eq!(format_eta(Some(Duration::from_secs(59))), "59s");
         assert_eq!(format_eta(Some(Duration::from_secs(3725))), "1h 2m");

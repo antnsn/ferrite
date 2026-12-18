@@ -75,9 +75,32 @@ pub struct SettingsPage {
     pub config_path: String,
 }
 
+/// How a choice reads on its button.
 fn title_case(s: &str) -> String {
+    match s {
+        "tcp" => return "TCP".into(),
+        "utp" => return "µTP".into(),
+        "socks5" => return "SOCKS5".into(),
+        "http" => return "HTTP".into(),
+        _ => {}
+    }
     let mut c = s.chars();
     c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+}
+
+/// Break `text` into at most two lines for a column `width` wide. The scene
+/// cannot measure text, so the estimate is on the cautious side; a second
+/// line that is still too long is ellipsized when drawn.
+fn two_lines(text: &str, width: f32) -> (&str, Option<&str>) {
+    let fit = (width / 6.6).max(12.0) as usize;
+    if text.chars().count() <= fit {
+        return (text, None);
+    }
+    let cut = text.char_indices().take(fit + 1).filter(|(_, c)| *c == ' ').map(|(i, _)| i).last();
+    match cut {
+        Some(cut) => (&text[..cut], Some(&text[cut + 1..])),
+        None => (text, None),
+    }
 }
 
 impl SettingsPage {
@@ -127,13 +150,36 @@ impl SettingsPage {
         Rect::new(area.x + PAD, area.y, (area.w - 2.0 * PAD).min(CONTENT_MAX_W).max(200.0), area.h)
     }
 
-    fn content_height(&self) -> f32 {
-        let rows = self.fields().count() as f32 * ROW_H;
-        TITLE_H + rows + if self.is_agents() { 150.0 } else { 0.0 } + 70.0
+    /// What is written under a row's label: its help, or what is wrong
+    /// with the value just entered.
+    fn row_help(&self, i: usize, f: &Field) -> (String, bool) {
+        match self.error.as_ref().filter(|(e, _)| *e == i) {
+            Some((_, message)) => (message.clone(), true),
+            None => (f.help.to_string(), false),
+        }
+    }
+
+    /// Width of the label and help column of a row.
+    fn text_width(&self, content: Rect, f: &Field) -> f32 {
+        self.control_rect(Rect::new(content.x, 0.0, content.w, ROW_H), f).x - content.x - 20.0
+    }
+
+    /// A row is taller when its help needs a second line.
+    fn row_height(&self, content: Rect, i: usize, f: &Field) -> f32 {
+        let (help, _) = self.row_help(i, f);
+        if two_lines(&help, self.text_width(content, f)).1.is_some() { ROW_H + 16.0 } else { ROW_H }
+    }
+
+    fn rows_height(&self, content: Rect) -> f32 {
+        self.fields().map(|(i, f)| self.row_height(content, i, f)).sum()
+    }
+
+    fn content_height(&self, area: Rect) -> f32 {
+        TITLE_H + self.rows_height(self.content(area)) + if self.is_agents() { 150.0 } else { 0.0 } + 70.0
     }
 
     fn max_scroll(&self, area: Rect) -> f32 {
-        (self.content_height() - area.h).max(0.0)
+        (self.content_height(area) - area.h).max(0.0)
     }
 
     fn nav_rect(&self, nav: Rect, i: usize) -> Rect {
@@ -142,7 +188,9 @@ impl SettingsPage {
 
     fn row_rect(&self, area: Rect, row: usize) -> Rect {
         let c = self.content(area);
-        Rect::new(c.x, c.y + TITLE_H + row as f32 * ROW_H - self.scroll, c.w, ROW_H)
+        let mut heights = self.fields().map(|(i, f)| self.row_height(c, i, f));
+        let above: f32 = heights.by_ref().take(row).sum();
+        Rect::new(c.x, c.y + TITLE_H + above - self.scroll, c.w, heights.next().unwrap_or(ROW_H))
     }
 
     /// The interactive part of a row.
@@ -175,7 +223,7 @@ impl SettingsPage {
     }
 
     fn footer_y(&self, area: Rect) -> f32 {
-        area.y + TITLE_H + self.fields().count() as f32 * ROW_H - self.scroll
+        area.y + TITLE_H + self.rows_height(self.content(area)) - self.scroll
     }
 
     fn agent_copy_rect(&self, area: Rect) -> Rect {
@@ -426,7 +474,6 @@ impl SettingsPage {
             }
             let control = self.control_rect(r, f);
             let text_w = control.x - r.x - 20.0;
-            let error = self.error.as_ref().filter(|(e, _)| *e == i).map(|(_, m)| m.clone());
 
             let label_w = (f.label.len() as f32 * 7.4 + 8.0).min(text_w);
             clipped(s, f.label.to_string(), Rect::new(r.x, r.y + 13.0, label_w, 20.0), TEXT, th.text, Font::Regular, Align::Left);
@@ -437,11 +484,13 @@ impl SettingsPage {
                     clipped(s, "Restart".into(), badge, 11.0, th.amber, Font::Semibold, Align::Center);
                 }
             }
-            let (help, help_color) = match error {
-                Some(message) => (message, th.red),
-                None => (f.help.to_string(), th.text_dim),
-            };
-            clipped(s, help, Rect::new(r.x, r.y + 34.0, text_w, 18.0), TEXT_SMALL, help_color, Font::Regular, Align::Left);
+            let (help, wrong) = self.row_help(i, f);
+            let help_color = if wrong { th.red } else { th.text_dim };
+            let (first, second) = two_lines(&help, text_w);
+            clipped(s, first.to_string(), Rect::new(r.x, r.y + 34.0, text_w, 18.0), TEXT_SMALL, help_color, Font::Regular, Align::Left);
+            if let Some(second) = second {
+                clipped(s, second.to_string(), Rect::new(r.x, r.y + 50.0, text_w, 18.0), TEXT_SMALL, help_color, Font::Regular, Align::Left);
+            }
 
             let value = self.config.get(f.key).unwrap_or_default();
             let editing = self.edit.as_ref().filter(|e| e.field == i);
@@ -465,7 +514,7 @@ impl SettingsPage {
                         } else if hover == Hit::Option(i, n) {
                             s.fill(seg, th.hover, 6.0);
                         }
-                        let (color, font) = if active { (Rgba::hex(0xFFFFFF), Font::Semibold) } else { (th.text, Font::Regular) };
+                        let (color, font) = if active { (th.on_accent(), Font::Semibold) } else { (th.text, Font::Regular) };
                         clipped(s, title_case(option), seg, TEXT_SMALL, color, font, Align::Center);
                     }
                 }

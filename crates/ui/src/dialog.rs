@@ -345,7 +345,7 @@ impl AddDialog {
         let a = if !enabled { 90 } else if hover == Hit::Confirm { 235 } else { 255 };
         s.fill(confirm, th.accent.alpha(a), 8.0);
         let label = if self.kind == DialogKind::Add { "Add torrent" } else { "Apply" };
-        s.text(label, confirm, TEXT, Rgba::hex(0xFFFFFF), Font::Semibold, Align::Center);
+        s.text(label, confirm, TEXT, th.on_accent(), Font::Semibold, Align::Center);
     }
 }
 

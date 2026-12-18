@@ -76,7 +76,7 @@ impl Theme {
             blue: Rgba::hex(0x4C9AFF),
             green: Rgba::hex(0x3FB970),
             amber: Rgba::hex(0xE0A53A),
-            red: Rgba::hex(0xF2555A),
+            red: Rgba::hex(0xF4666B),
         }
     }
 
@@ -89,14 +89,20 @@ impl Theme {
             hover: Rgba(0, 0, 0, 10),
             selection: Rgba::hex(0xE2551F).alpha(32),
             text: Rgba::hex(0x1B1C20),
-            text_dim: Rgba::hex(0x6A6E7A),
+            text_dim: Rgba::hex(0x60646F),
             accent: Rgba::hex(0xE2551F),
             track: Rgba(0, 0, 0, 22),
-            blue: Rgba::hex(0x1F6FEB),
-            green: Rgba::hex(0x1A9A50),
-            amber: Rgba::hex(0xB57B10),
-            red: Rgba::hex(0xD63A40),
+            blue: Rgba::hex(0x1A62D4),
+            green: Rgba::hex(0x127A3E),
+            amber: Rgba::hex(0x8A5A00),
+            red: Rgba::hex(0xC42B33),
         }
+    }
+
+    /// Text on an accent fill. White on the orange is too faint to read
+    /// comfortably (about 3:1); this ink is 5:1 or better in both themes.
+    pub fn on_accent(&self) -> Rgba {
+        Rgba::hex(0x1B0E08)
     }
 }
 
@@ -949,7 +955,7 @@ impl View {
             let down = hot && self.pressed == Hit::Button(i);
             let (fill, fg) = if primary {
                 let a = if down { 200 } else if hot { 235 } else { 255 };
-                (th.accent.alpha(a), Rgba::hex(0xFFFFFF))
+                (th.accent.alpha(a), th.on_accent())
             } else if !enabled {
                 (Rgba::TRANSPARENT, th.text_dim.alpha(110))
             } else if down {

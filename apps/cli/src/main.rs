@@ -64,6 +64,8 @@ fn ctl(args: &[String]) -> Result<(), String> {
                 let value = match value {
                     "true" => true.into(),
                     "false" => false.into(),
+                    // A list, for the methods that take one: tags='["a","b"]'.
+                    v if v.starts_with('[') => serde_json::from_str(v).unwrap_or_else(|_| v.into()),
                     // Only setting values are numeric; hashes may look like numbers.
                     v if name == "value" => v.parse::<i64>().map_or_else(|_| v.into(), serde_json::Value::from),
                     v => v.into(),

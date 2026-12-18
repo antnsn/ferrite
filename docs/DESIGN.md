@@ -43,18 +43,27 @@ CSS variables in `crates/api/web/app.css`; in the native apps they are
 | `line` | white 6% | black 9% | hairlines, field borders |
 | `hover` | white 5% | black 4% | row and button hover |
 | `text` | `#E8E9ED` | `#1B1C20` | primary text |
-| `dim` | `#9296A3` | `#6A6E7A` | secondary text, captions, units |
+| `dim` | `#9296A3` | `#60646F` | secondary text, captions, units |
 | `accent` | `#F0683A` | `#E2551F` | the one primary action per view, selection, focus |
-| `blue` | `#4C9AFF` | `#1F6FEB` | downloading |
-| `green` | `#3FB970` | `#1A9A50` | seeding, completed |
-| `amber` | `#E0A53A` | `#B57B10` | working on it: checking, metadata, moving; "needs restart" |
-| `red` | `#F2555A` | `#D63A40` | errors, destructive actions |
+| `on-accent` | `#1B0E08` | `#1B0E08` | text on an accent fill |
+| `blue` | `#4C9AFF` | `#1A62D4` | downloading |
+| `green` | `#3FB970` | `#127A3E` | seeding, completed |
+| `amber` | `#E0A53A` | `#8A5A00` | working on it: checking, metadata, moving; "needs restart" |
+| `red` | `#F4666B` | `#C42B33` | errors, destructive actions |
 
 Selection is `accent` at about 15% opacity. The accent is the orange of the
 logo and is used sparingly: one filled button per view at most.
 
-State colours are never the only signal: every state also has its word
-("Seeding", "Queued") next to the colour.
+Every colour that is used for text reaches 4.5:1 on every surface it sits
+on: `bg`, `panel`, a raised control and a selected row. That is why text on
+the accent is the dark `on-accent` and not white (white on the orange is
+about 3:1), and why the light theme's state colours are darker than they
+would be as fills alone. Check a new or changed colour against all four
+surfaces before using it.
+
+State colours are never the only signal: a state is shown as its word
+("Seeding", "Queued") in its colour, and the progress bar repeats the
+colour.
 
 ### Type
 
@@ -102,10 +111,12 @@ in conversation and code review.
 | Toolbar | Add (the only filled button), then actions on the selection, then search, then Labels / Settings. Actions that need a selection are disabled, not hidden. |
 | Filter chips | State filters with counts, always in the order All, Downloading, Seeding, Queued, Paused, Error. Category and tag filters sit to the right and only appear when there is something to filter by. |
 | Torrent table | Sortable columns; the name column takes the spare width and ellipsizes; numeric columns are right-aligned. Columns drop out in a fixed order as the window narrows, name and progress last. |
-| Progress bar | Filled in the state colour with the percentage inside; one decimal. |
-| Dialog | Title, content, actions bottom-right with the primary action last. Escape closes, Enter confirms. Destructive choices are an explicit checkbox, never the default. |
+| Progress bar | A thin bar filled in the state colour, with the percentage beside it in the text colour; one decimal. Never text on top of the fill, where it cannot keep its contrast. |
+| Status | The state's word in the state's colour; paused and queued in `dim`. An error shows what went wrong, ellipsized, in full on hover. |
+| Icons | One set per front end, drawn as outlines in the text colour on a 16 px grid: the icon font in the native apps, the inline SVGs in `app.js` on the web. No emoji or Unicode symbols standing in for icons. A button that shows only its icon has its name as tooltip and accessible label. |
+| Dialog | Title, content, actions bottom-right with the primary action last. Escape closes, Enter confirms. Destructive choices are an explicit checkbox, never the default. The button that removes or deletes is filled `red`, not `accent`. |
 | Field | Label above, 32 px high. A change is saved when the field is left; failures are reported and the old value restored. Placeholder text says what an empty field means ("Default", "Unlimited"). |
-| Notification | Short, bottom corner, stacks, disappears by itself; errors stay longer than confirmations. Never a modal for something that did not need a decision. |
+| Notification | Short, bottom corner, stacks, disappears by itself; errors stay longer than confirmations. A dot in `red` or `green` says which it is. Never a modal for something that did not need a decision. |
 | Empty state | One line saying what is missing and one saying how to fix it. |
 | Status bar | Total rates, counts, DHT, port; the same facts in the same order on every front end. |
 
@@ -119,6 +130,11 @@ apps as much as to the web.
   space.
 - Several filled buttons in one view. One primary action; the rest are plain.
 - Dim text on a coloured background, or any text under 4.5:1 contrast.
+  White text on the accent is the usual offender.
+- A coloured stripe down one side of a box to say what kind it is.
+- Emoji or Unicode symbols used as icons.
+- Scrollbars, placeholders and selection left in the browser's default
+  colours.
 - A placeholder as the only label of a field.
 - Status dots that pulse, badges on everything, icons that only decorate.
 - Hover effects that move things (lifts, scales). Hover changes colour only.
@@ -144,8 +160,9 @@ apps as much as to the web.
 - Everything reachable with the keyboard; focus is always visible (accent
   outline).
 - Delete removes, Escape clears the selection or closes, Ctrl/Cmd+A selects
-  all, Enter opens details. Shortcuts are the same on every front end,
-  with Cmd for Ctrl on macOS.
+  all, Enter opens details, the arrow keys and Home/End move through the
+  list. Shortcuts are the same on every front end, with Cmd for Ctrl on
+  macOS.
 - Text contrast at least 4.5:1 against its background in both themes.
 - Follow the system light/dark setting unless the user picked one.
 - Interactive targets at least 28 px; 40 px on touch layouts.

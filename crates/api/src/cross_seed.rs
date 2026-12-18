@@ -460,6 +460,18 @@ pub(crate) struct Fetcher {
     http: reqwest::Client,
 }
 
+/// What went wrong with a request, in words that say what to look at.
+/// Never includes the URL, which may carry a key.
+fn explain(e: reqwest::Error) -> String {
+    if e.is_timeout() {
+        "the server did not answer in time".to_string()
+    } else if e.is_connect() {
+        "could not connect to the server".to_string()
+    } else {
+        e.without_url().to_string()
+    }
+}
+
 impl Fetcher {
     pub fn new() -> Result<Fetcher, String> {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
@@ -474,11 +486,11 @@ impl Fetcher {
     /// The body at `url`. Errors never include the URL, which may carry a key.
     pub fn get(&self, url: &str) -> Result<Vec<u8>, String> {
         self.rt.block_on(async {
-            let res = self.http.get(url).send().await.map_err(|e| e.without_url().to_string())?;
+            let res = self.http.get(url).send().await.map_err(explain)?;
             if !res.status().is_success() {
                 return Err(format!("HTTP {}", res.status().as_u16()));
             }
-            let bytes = res.bytes().await.map_err(|e| e.without_url().to_string())?;
+            let bytes = res.bytes().await.map_err(explain)?;
             if bytes.len() > MAX_TORRENT_BYTES {
                 return Err("the response is too large".to_string());
             }

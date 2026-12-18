@@ -36,7 +36,28 @@ function eta(s) {
   const d = Math.floor(s / 86400), hh = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
   return d ? `${d}d ${hh}h` : hh ? `${hh}h ${m}m` : m ? `${m}m ${s % 60}s` : `${s}s`;
 }
-const ratio = (t) => (t.size_bytes ? (t.uploaded_bytes / t.size_bytes).toFixed(2) : '');
+const ratio = (t) => (t.size_bytes && t.uploaded_bytes ? (t.uploaded_bytes / t.size_bytes).toFixed(2) : '');
+
+// One set of icons, drawn on a 16 px grid with the text colour.
+const ICONS = {
+  add: '<path d="M8 3v10M3 8h10"/>',
+  play: '<path d="M5 3.5v9l7-4.5z"/>',
+  pause: '<path d="M5.5 3.5v9M10.5 3.5v9"/>',
+  details: '<path d="M3 4.5h10M3 8h10M3 11.5h10"/>',
+  top: '<path d="M3.5 3h9M8 13V6M5 8.5l3-3 3 3"/>',
+  bottom: '<path d="M3.5 13h9M8 3v7M5 7.5l3 3 3-3"/>',
+  remove: '<path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5M6.8 7v3.5M9.2 7v3.5"/>',
+  rss: '<path d="M3.5 8.5a4 4 0 0 1 4 4M3.5 4.5a8 8 0 0 1 8 8"/><circle cx="4" cy="12" r=".9" fill="currentColor" stroke="none"/>',
+  labels: '<path d="M2.5 8.2V3.5a1 1 0 0 1 1-1h4.7l5.3 5.3a1 1 0 0 1 0 1.4l-4.3 4.3a1 1 0 0 1-1.4 0z"/><circle cx="5.6" cy="5.6" r=".9" fill="currentColor" stroke="none"/>',
+  settings: '<circle cx="8" cy="8" r="2"/><circle cx="8" cy="8" r="4.6"/><path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.15 1.15M11.25 11.25l1.15 1.15M3.6 12.4l1.15-1.15M11.25 4.75l1.15-1.15"/>',
+  signout: '<path d="M6.5 2.5h-3v11h3M10 5l3 3-3 3M13 8H6.5"/>',
+  x: '<path d="M4 4l8 8M12 4l-8 8"/>',
+};
+function icon(name) {
+  const el = h('span', { class: 'ico', 'aria-hidden': 'true' });
+  el.innerHTML = `<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">${ICONS[name]}</svg>`;
+  return el;
+}
 
 // What the user sees, which is a little finer than the engine's states.
 function statusOf(t) {
@@ -51,7 +72,7 @@ function statusOf(t) {
 }
 
 function toast(message, ok) {
-  const el = h('div', { class: 'toast' + (ok ? ' ok' : '') }, message);
+  const el = h('div', { class: 'toast' + (ok ? ' ok' : '') }, h('span', { class: 'dot' }), h('span', {}, message));
   document.getElementById('toasts').append(el);
   setTimeout(() => el.remove(), ok ? 2500 : 6000);
 }
@@ -93,6 +114,8 @@ function showLogin() {
   const err = h('div', { class: 'err' });
   const pw = h('input', { class: 'field', type: 'password', placeholder: 'Password', autocomplete: 'current-password', 'aria-label': 'Password' });
   const go = h('button', { class: 'btn primary', type: 'submit' }, 'Sign in');
+  // There is one account; naming it lets password managers file the password.
+  const user = h('input', { type: 'text', name: 'username', autocomplete: 'username', value: 'ferrite', hidden: true });
   const form = h('form', { class: 'login', onsubmit: async (e) => {
     e.preventDefault();
     go.disabled = true;
@@ -104,7 +127,7 @@ function showLogin() {
     } catch { err.textContent = 'Ferrite is not reachable.'; }
     go.disabled = false;
     pw.select();
-  } }, h('img', { src: '/logo.svg', alt: '' }), h('h1', {}, 'Ferrite'), pw, go, err);
+  } }, h('img', { src: '/logo.svg', alt: '' }), h('h1', {}, 'Ferrite'), user, pw, go, err);
   $app.replaceChildren(form);
   pw.focus();
 }
@@ -138,14 +161,14 @@ let ui = {};
 
 function showMain() {
   const tool = (icon, label, onclick, extra) =>
-    h('button', { class: 'btn ' + (extra || ''), type: 'button', title: label, onclick }, icon, h('span', { class: 'label' }, label));
+    h('button', { class: 'btn ' + (extra || ''), type: 'button', title: label, 'aria-label': label, onclick }, window.icon(icon), h('span', { class: 'label' }, label));
   ui = {
-    resume: tool('▶', 'Resume', () => onSelected('torrents.resume')),
-    pause: tool('⏸', 'Pause', () => onSelected('torrents.pause')),
-    files: tool('☰', 'Details', () => showDetails()),
-    top: tool('⤒', 'Top', () => moveSelected('top'), 'ghost'),
-    bottom: tool('⤓', 'Bottom', () => moveSelected('bottom'), 'ghost'),
-    remove: tool('✕', 'Remove', () => showRemove(), 'danger'),
+    resume: tool('play', 'Resume', () => onSelected('torrents.resume')),
+    pause: tool('pause', 'Pause', () => onSelected('torrents.pause')),
+    files: tool('details', 'Details', () => showDetails()),
+    top: tool('top', 'Move to top', () => moveSelected('top'), 'ghost compact queue'),
+    bottom: tool('bottom', 'Move to bottom', () => moveSelected('bottom'), 'ghost compact queue'),
+    remove: tool('remove', 'Remove', () => showRemove(), 'danger'),
     filters: h('div', { class: 'filters' }),
     head: h('tr'),
     body: h('tbody'),
@@ -156,13 +179,13 @@ function showMain() {
     oninput: (e) => { state.search = e.target.value.toLowerCase(); render(); } });
   const header = h('header', {},
     h('div', { class: 'brand' }, h('img', { src: '/logo.svg', alt: '' }), h('span', {}, 'Ferrite')),
-    tool('＋', 'Add', () => showAdd(), 'primary'),
+    tool('add', 'Add', () => showAdd(), 'primary'),
     h('div', { class: 'sep' }), ui.resume, ui.pause, ui.files, ui.top, ui.bottom, ui.remove,
     h('div', { class: 'spacer' }), search,
-    tool('⌁', 'RSS', () => showFeeds(), 'ghost'),
-    tool('#', 'Labels', () => showLabels(), 'ghost'),
-    tool('⚙', 'Settings', () => showSettings(), 'ghost'),
-    tool('⎋', 'Sign out', async () => { await fetch('/api/logout', { method: 'POST' }); showLogin(); }, 'ghost'));
+    tool('rss', 'RSS', () => showFeeds(), 'ghost nav'),
+    tool('labels', 'Labels', () => showLabels(), 'ghost nav'),
+    tool('settings', 'Settings', () => showSettings(), 'ghost nav'),
+    tool('signout', 'Sign out', async () => { await fetch('/api/logout', { method: 'POST' }); showLogin(); }, 'ghost compact'));
   const table = h('table', {}, h('thead', {}, ui.head), ui.body);
   const list = h('div', { class: 'list', onclick: (e) => { if (e.target === list || e.target === ui.empty) select(null); } }, table, ui.empty);
   $app.replaceChildren(header, ui.filters, list, ui.foot);
@@ -257,12 +280,12 @@ function render() {
   const s = state.status;
   if (s) {
     const fwd = { mapped: `forwarded (${s.port_forwarding.method})`, searching: 'looking for router…', failed: 'not forwarded', off: null }[s.port_forwarding.state];
-    ui.foot.replaceChildren(
+    ui.foot.replaceChildren(...[
       h('span', { class: 'rate down' }, rate(s.download_rate) || '0 B/s'),
       h('span', { class: 'rate up' }, rate(s.upload_rate) || '0 B/s'),
       h('span', {}, `${s.torrents} torrent${s.torrents === 1 ? '' : 's'}`),
       h('span', {}, `${s.connections} connections`),
-      s.dht_nodes == null ? null : h('span', {}, `DHT ${s.dht_nodes} nodes`),
+      h('span', {}, s.dht_nodes == null ? 'DHT off' : `DHT ${s.dht_nodes} nodes`),
       h('span', { title: s.port_forwarding.error || '' }, `Port ${s.listen_port}` + (fwd ? ` · ${fwd}` : '')),
       s.ip_filter.ranges || s.ip_filter.error
         ? h('span', { class: s.ip_filter.error ? 'warn' : '', title: s.ip_filter.error || `${s.ip_filter.refused} connections refused` },
@@ -273,22 +296,22 @@ function render() {
         title: 'Alternative speed limits. Set them, and a schedule, under Settings.',
         onclick: async () => { if (await act('settings.set', { key: 'speed.use_alt_limits', value: !s.alt_limits })) refresh(); } },
         s.alt_limits ? 'Alternative limits on' : 'Alternative limits'),
-      h('span', {}, 'Ferrite ' + s.version));
+      h('span', {}, 'Ferrite ' + s.version)].filter(Boolean));
   }
 }
 
 function makeRow(hash) {
   const cell = (cls) => h('td', { class: cls });
-  const fill = h('i'), pct = h('span');
+  const fill = h('i'), pct = h('span', { class: 'pct num' });
   const st = h('span', { class: 'st' });
   const row = {
     hash, fill, pct, st,
     queue: cell('c-queue r dim num'), name: cell('c-name name'), category: cell('c-cat dim'), tags: cell('c-tags dim'), size: cell('c-size r num'),
-    bar: h('div', { class: 'bar' }, fill, pct), down: cell('c-down r num'), up: cell('c-up r num'),
+    bar: h('div', { class: 'bar' }, fill), down: cell('c-down r num'), up: cell('c-up r num'),
     peers: cell('c-peers r num'), eta: cell('c-eta r num'), ratio: cell('c-ratio r num dim'),
   };
   row.tr = h('tr', { onclick: (e) => select(hash, e), ondblclick: () => { select(hash); showDetails(); } },
-    row.queue, row.name, row.category, row.tags, row.size, h('td', { class: 'c-progress' }, row.bar), h('td', { class: 'c-status' }, st),
+    row.queue, row.name, row.category, row.tags, row.size, h('td', { class: 'c-progress' }, h('div', { class: 'prog' }, row.bar, pct)), h('td', { class: 'c-status' }, st),
     row.down, row.up, row.peers, row.eta, row.ratio);
   return row;
 }
@@ -307,6 +330,7 @@ function updateRow(row, t) {
   row.bar.className = 'bar s-' + cls;
   row.st.className = 'st s-' + cls;
   set(row.st, label);
+  row.st.title = label;
   set(row.down, rate(t.download_rate));
   set(row.up, rate(t.upload_rate));
   set(row.peers, t.peers ? `${t.peers} (${t.seeds})` : '');
@@ -344,6 +368,18 @@ document.addEventListener('keydown', (e) => {
   if (!state.timer || document.querySelector('dialog[open]') || e.target.matches('input, textarea, select')) return;
   if (e.key === 'Delete' && state.selected.size) showRemove();
   else if (e.key === 'Escape') select(null);
+  else if (e.key === 'Enter' && state.selected.size === 1 && !e.target.closest('button, a, [role=button]')) showDetails();
+  else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) {
+    const order = visible().map((t) => t.hash);
+    if (!order.length) return;
+    e.preventDefault();
+    const down = e.key === 'ArrowDown', last = order.length - 1;
+    const picked = order.map((hash, i) => (state.selected.has(hash) ? i : -1)).filter((i) => i >= 0);
+    const at = picked.length ? (down ? picked[picked.length - 1] : picked[0]) : -1;
+    const to = e.key === 'Home' ? 0 : e.key === 'End' ? last : at < 0 ? (down ? 0 : last) : Math.max(0, Math.min(last, at + (down ? 1 : -1)));
+    select(order[to]);
+    state.rows.get(order[to])?.tr.scrollIntoView({ block: 'nearest' });
+  }
   else if (e.key === 'a' && (e.ctrlKey || e.metaKey)) {
     e.preventDefault();
     state.selected = new Set(visible().map((t) => t.hash));
@@ -355,6 +391,9 @@ document.addEventListener('keydown', (e) => {
 
 function fileList(files, checked) {
   const boxes = files.map((f) => h('input', { type: 'checkbox', checked: checked(f) }));
+  // The folder every file is in is the torrent's name, shown above already.
+  const parts = files.map((f) => f.path.split(/[\\/]/));
+  const cut = parts.length && parts.every((p) => p.length > 1 && p[0] === parts[0][0]) ? parts[0][0].length + 1 : 0;
   const total = h('span', { class: 'caption' });
   const update = () => {
     const picked = files.filter((_, i) => boxes[i].checked);
@@ -368,7 +407,7 @@ function fileList(files, checked) {
       h('button', { class: 'btn ghost', type: 'button', onclick: all(true) }, 'All'),
       h('button', { class: 'btn ghost', type: 'button', onclick: all(false) }, 'None')),
     h('div', { class: 'files' }, files.map((f, i) =>
-      h('label', {}, boxes[i], h('span', { class: 'path', title: f.path }, f.path), h('span', { class: 'dim num' }, bytes(f.size_bytes))))));
+      h('label', {}, boxes[i], h('span', { class: 'path', title: f.path }, f.path.slice(cut)), h('span', { class: 'dim num' }, bytes(f.size_bytes))))));
   return { el, skipped: () => files.filter((_, i) => !boxes[i].checked).map((f) => f.index) };
 }
 
@@ -463,7 +502,7 @@ function showRemove() {
     h('label', { class: 'row' }, del, 'Also delete the downloaded files'),
   ], (close) => [
     h('button', { class: 'btn', type: 'button', onclick: close }, 'Cancel'),
-    h('button', { class: 'btn primary', type: 'submit', onclick: async () => {
+    h('button', { class: 'btn destructive', type: 'submit', onclick: async () => {
       for (const t of targets) await act('torrents.remove', { hash: t.hash, delete_files: del.checked });
       state.selected.clear();
       close();
@@ -589,9 +628,9 @@ async function showLabels() {
           field(c, 'save_path', 'Default save path', 'long', 'Save path'),
           field(c, 'ratio_limit', 'Default', 'num', 'Ratio limit'),
           field(c, 'seed_minutes', 'Default', 'num', 'Seeding time limit'),
-          h('button', { class: 'btn ghost danger', type: 'button', title: 'Remove ' + c.name, onclick: async () => {
+          h('button', { class: 'btn ghost danger', type: 'button', title: 'Remove ' + c.name, 'aria-label': 'Remove ' + c.name, onclick: async () => {
             if (await act('categories.remove', { name: c.name })) { categories.splice(categories.indexOf(c), 1); draw(); refresh(); }
-          } }, '✕'),
+          } }, icon('x')),
         ])) : h('div', { class: 'dim' }, 'No categories yet.'),
       h('div', { class: 'caption' }, 'Torrents in a category are saved to its path and follow its seeding limits, unless they have their own. Write none for no limit.'),
       adder('New category', async (name) => {
@@ -602,9 +641,9 @@ async function showLabels() {
       }),
       h('h3', {}, 'Tags'),
       tags.length ? h('div', { class: 'tags' }, tags.map((tag) => h('span', { class: 'tag' }, tag,
-        h('button', { type: 'button', title: 'Remove ' + tag, onclick: async () => {
+        h('button', { type: 'button', title: 'Remove ' + tag, 'aria-label': 'Remove ' + tag, onclick: async () => {
           if (await act('tags.remove', { tags: [tag] })) { tags.splice(tags.indexOf(tag), 1); draw(); refresh(); }
-        } }, '✕')))) : h('div', { class: 'dim' }, 'No tags yet.'),
+        } }, icon('x'))))) : h('div', { class: 'dim' }, 'No tags yet.'),
       adder('New tag', async (name) => {
         const all = await act('tags.create', { tags: [name] });
         if (!all) return false;
@@ -645,8 +684,8 @@ async function showFeeds() {
         h('span', { class: 'path', title: f.url }, f.name),
         h('span', { class: 'path ' + (f.error ? 'bad' : 'dim'), title: f.error || '' },
           f.error || (f.fetched ? `${f.items.length} item${f.items.length === 1 ? '' : 's'}` : 'Not read yet')),
-        h('button', { class: 'btn ghost danger', type: 'button', title: 'Remove ' + f.name,
-          onclick: () => again(act('rss.remove_feed', { url: f.url })) }, '✕'),
+        h('button', { class: 'btn ghost danger', type: 'button', title: 'Remove ' + f.name, 'aria-label': 'Remove ' + f.name,
+          onclick: () => again(act('rss.remove_feed', { url: f.url })) }, icon('x')),
       ])) : h('div', { class: 'dim' }, 'No feeds yet.'),
       h('div', { class: 'inline' },
         adder('Feed address (https://…)', (url) => act('rss.add_feed', { url })),
@@ -668,8 +707,8 @@ async function showFeeds() {
           ruleField(r, 'must_not_contain', 'Nothing', 'Title must not contain'),
           ruleField(r, 'category', 'None', 'Category'),
           ruleField(r, 'tags', 'None', 'Tags'),
-          h('button', { class: 'btn ghost danger', type: 'button', title: 'Remove ' + r.name,
-            onclick: () => again(act('rss.remove_rule', { name: r.name })) }, '✕'),
+          h('button', { class: 'btn ghost danger', type: 'button', title: 'Remove ' + r.name, 'aria-label': 'Remove ' + r.name,
+            onclick: () => again(act('rss.remove_rule', { name: r.name })) }, icon('x')),
         ])) : h('div', { class: 'dim' }, 'No rules yet.'),
       h('div', { class: 'caption' }, 'A rule adds new items whose title has every word: "show 1080p | show 720p" means show and 1080p, or show and 720p. ' +
         '* and ? stand for any text and any one character. Rules look at items that arrive after the feed was first read; older ones can be added below.'),
@@ -723,6 +762,7 @@ async function showSettings() {
       const numeric = s.type === 'integer' || s.type === 'number';
       const short = numeric || s.type === 'time';
       control = h('input', { class: 'field' + (short ? ' num' : ' long'), type: numeric ? 'number' : s.type === 'time' ? 'time' : 'text', value: s.value,
+        title: short ? null : s.value, 'aria-label': s.label,
         min: s.min, max: s.max, step: s.type === 'number' ? '0.1' : null, disabled: s.user_only,
         onchange: (e) => commit(e.target.value, () => { e.target.value = s.value; }) });
     }
