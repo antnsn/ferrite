@@ -39,6 +39,17 @@ pub enum Alert {
     Error,
 }
 
+/// An alert with the app's icon. AppKit takes the icon from the bundle,
+/// and for a bare binary that is the folder the binary is in.
+fn new_alert() -> Retained<NSAlert> {
+    let mtm = mtm();
+    let alert = NSAlert::new(mtm);
+    if let Some(icon) = NSApplication::sharedApplication(mtm).applicationIconImage() {
+        unsafe { alert.setIcon(Some(&icon)) };
+    }
+    alert
+}
+
 /// A modal message. The first paragraph of `text` is the headline, the rest
 /// the explanation under it.
 pub fn alert(text: &str, kind: Alert) {
@@ -50,7 +61,7 @@ pub fn alert(text: &str, kind: Alert) {
         app.activateIgnoringOtherApps(true);
     }
     let (headline, detail) = text.split_once("\n\n").unwrap_or((text, ""));
-    let alert = NSAlert::new(mtm);
+    let alert = new_alert();
     alert.setMessageText(&ns(headline));
     alert.setInformativeText(&ns(detail));
     alert.setAlertStyle(match kind {
@@ -66,7 +77,7 @@ pub fn alert(text: &str, kind: Alert) {
 pub fn confirm_remove(count: usize) -> Option<bool> {
     let mtm = mtm();
     let what = if count == 1 { "this torrent".to_string() } else { format!("{count} torrents") };
-    let alert = NSAlert::new(mtm);
+    let alert = new_alert();
     alert.setMessageText(&ns(&format!("Remove {what} from the list?")));
     alert.setInformativeText(&ns("The downloaded files stay on disk unless you choose to delete them."));
     // Deleting is a box to tick, never the default.
