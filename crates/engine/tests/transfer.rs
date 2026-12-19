@@ -337,6 +337,28 @@ async fn paused_magnet_stays_paused() {
     assert_eq!(session.status(&hash).unwrap().state, TorrentState::Metadata);
 }
 
+/// A paused torrent is still paused after a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn paused_torrent_stays_paused() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("data.bin"), random_bytes(200_003)).unwrap();
+    let torrent = create_torrent(&dir.path().join("data.bin"), 65536, &[]).unwrap();
+    let rt = tokio::runtime::Handle::current();
+
+    let session = Session::new(config(dir.path(), Some(state_dir.path())), rt.clone()).unwrap();
+    let hash = session.add_torrent_bytes(&torrent, None).unwrap();
+    wait_for(&session, &hash, TorrentState::Seeding).await;
+    session.pause(&hash).unwrap();
+    wait_for(&session, &hash, TorrentState::Paused).await;
+    session.shutdown();
+    drop(session);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let session = Session::new(config(dir.path(), Some(state_dir.path())), rt).unwrap();
+    assert_eq!(session.status(&hash).unwrap().state, TorrentState::Paused);
+}
+
 /// Queueing: only `max_active_downloads` torrents run, in queue order;
 /// pausing or reordering hands the slot on, and the order survives a restart.
 #[tokio::test(flavor = "multi_thread")]
