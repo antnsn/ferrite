@@ -704,7 +704,9 @@ impl Session {
     /// fails the files stay where they were and the torrent shows the error.
     /// Not available until a magnet link has its metadata.
     pub fn set_location(&self, hash: &InfoHash, dir: PathBuf) -> Result<(), Error> {
-        let Entry::Torrent(t) = self.entry(hash)? else { return Err(Error::NotFound) };
+        let Entry::Torrent(t) = self.entry(hash)? else {
+            return Err(Error::Io(std::io::Error::other("a magnet link cannot be moved until its metadata has arrived")));
+        };
         if dir == t.save_dir {
             return Ok(());
         }

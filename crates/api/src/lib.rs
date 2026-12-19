@@ -1001,10 +1001,20 @@ pub fn call_as(ctrl: &Controller, method: &str, params: &Value, access: Access) 
             if path.is_empty() {
                 return Err("'path' must not be empty".into());
             }
+            // One that cannot be moved does not stop the others; the answer
+            // then says how many were, so that a half-done call is not
+            // taken for one that did nothing.
+            let mut failed = Vec::new();
             for h in &hashes {
-                ctrl.set_location(h, PathBuf::from(path))?;
+                if let Err(e) = ctrl.set_location(h, PathBuf::from(path)) {
+                    failed.push(e);
+                }
             }
-            Ok(json!({ "affected": hashes.len(), "path": path }))
+            match failed.first() {
+                None => Ok(json!({ "affected": hashes.len(), "path": path })),
+                Some(e) if hashes.len() == 1 => Err(e.clone()),
+                Some(e) => Err(format!("{} of {} moved; {e}", hashes.len() - failed.len(), hashes.len())),
+            }
         }
         "tags.list" => Ok(json!(ctrl.tags())),
         "tags.create" => {
@@ -1411,6 +1421,17 @@ mod tests {
         addr
     }
 
+    /// A magnet link without its metadata has no files to move, and says so.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_magnet_without_metadata_cannot_be_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = controller(dir.path());
+        let magnet = "11".repeat(20);
+        call(&c, "torrents.add", &json!({ "source": magnet, "paused": true })).unwrap();
+        let refused = call(&c, "torrents.set_location", &json!({ "hash": magnet, "path": dir.path().join("elsewhere").to_string_lossy() })).unwrap_err();
+        assert!(refused.contains("metadata"), "{refused}");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn rss_feeds_and_rules() {
         let dir = tempfile::tempdir().unwrap();
@@ -1633,6 +1654,7 @@ mod tests {
         })
         .await;
         assert_eq!(c.session.status(&hash_bytes).unwrap().down_limit, 100 * 1024, "limits survive a move");
+
         call(&c, "torrents.recheck", &json!({ "hash": hash })).unwrap();
         tick_until(&c, "the check is done", || c.session.status(&hash_bytes).unwrap().state == TorrentState::Seeding).await;
 
