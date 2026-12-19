@@ -6,7 +6,8 @@ be shared is shared, and a platform frontend is a thin shell around it.**
 ```
                  ┌────────────────────────── frontends ──────────────────────────┐
                  │  apps/windows      apps/daemon        apps/cli                 │
-                 │  (Win32 window)    (headless)         (terminal, ctl, mcp)     │
+                 │  apps/macos        (headless)         (terminal, ctl, mcp)     │
+                 │  (native window)                                               │
                  └───────┬───────────────┬──────────────────┬─────────────────────┘
                          │               │                  │
         ┌────────────────┤               │                  │

@@ -1,11 +1,15 @@
 # Writing a platform shell
 
 The desktop app for each OS is a small native program around shared code.
-`apps/windows` is the only one so far and is the reference: about 1300 lines
+There are two so far. `apps/windows` is the reference: about 1300 lines
 in `app.rs` (window, input, menus, tray), `native.rs` (folder picker,
-clipboard, autostart) and `icon.rs`. A macOS or Linux shell goes in
-`apps/macos` or `apps/linux`, as its own workspace member producing a binary
-named `ferrite`.
+clipboard, autostart) and `icon.rs`. `apps/macos` is the same on AppKit, and
+the one to read before a port to a toolkit made of objects and callbacks. A
+Linux shell goes in `apps/linux`, as its own workspace member.
+
+Cargo cannot build two binaries of one name in a workspace, so only the
+Windows app's is called `ferrite`. The others are named after their package
+(`ferrite-macos`) and get their name when they are packaged.
 
 Read [ARCHITECTURE.md](ARCHITECTURE.md) first. What the result should look and
 behave like is in [DESIGN.md](DESIGN.md). The short version: the shell
@@ -77,6 +81,11 @@ All coordinates are **logical pixels** (physical divided by the scale).
 | Scroll | `view.wheel(lines)`, positive is down |
 | Navigation keys, Enter, Escape, Backspace, Tab, select-all | `view.key(Key::…, mods)` → `Action` |
 | Typed text | `view.text_input(&str)`, only while `view.wants_text()` |
+
+Typed text is what the platform's text input makes of the keys, not what a
+key event says: with a dead key one character takes two presses, and on
+many keyboard layouts `~`, `^` and the accents are typed that way. That is
+`WM_CHAR` on Windows and `insertText:` on macOS.
 
 The shell also owns the shortcuts that are not `Key`s: Delete → `Command::Remove`,
 open-file (Ctrl/Cmd+O) → `Command::AddTorrent`, paste (Ctrl/Cmd+V, when
@@ -179,35 +188,76 @@ changes:
 the runtime about half a second before the process exits, so trackers hear
 "stopped" and resume data is flushed.
 
-## Before the first non-Windows shell works
+## What the shared code needs from a platform
 
-Two things in the shared code are still Windows-shaped. Fix them as part of
-the first port, in the shared crates, not in the shell:
+Two things in the shared code depend on the fonts a system has. The macOS
+port settled how; a Linux port has to check them:
 
-1. **Icons.** `Font::Icon` text uses code points from Segoe Fluent Icons /
-   Segoe MDL2 Assets (`crates/ui/src/view.rs`, `settings.rs`, `dialog.rs`;
-   the family is chosen in `crates/render/src/lib.rs`). Those fonts exist only
-   on Windows. Options: bundle one open-licensed icon font and load it into
-   the `FontSystem` on every platform (simplest, and makes all platforms look
-   the same), or map the icons to SF Symbols code points on macOS.
-2. **UI font.** `UI_FAMILY` in `crates/render/src/lib.rs` falls back to
-   "Helvetica Neue" on macOS and "Cantarell" elsewhere. Check that the
-   system font is found and that `Font::Semibold` resolves to a real weight.
+1. **Icons.** `Font::Icon` text uses the code points the icons have in Segoe
+   Fluent Icons / Segoe MDL2 Assets (`mod icon` in `crates/ui/src/*.rs`).
+   Those fonts exist only on Windows, so the renderer loads its own on every
+   platform: `crates/render/fonts/ferrite-icons.ttf`, a subset of Fluent
+   System Icons with each glyph at the code point the UI code uses. A new
+   icon in `crates/ui` needs a row in `fonts/subset.py` and a rebuilt font,
+   or it is missing wherever Segoe's icon fonts are not installed.
+2. **UI font.** `UI_FAMILY` in `crates/render/src/lib.rs` names the family:
+   "Helvetica Neue" on macOS, "Cantarell" elsewhere. The text shaper only
+   takes a weight the family really has, so `semibold_weight` picks what
+   `Font::Semibold` gets from the weights that are installed. Check both for
+   your platform's font. San Francisco is not used on macOS yet: it is one
+   variable font, of which this version of the shaper draws only the regular
+   weight.
+
+Metal also needed two fixes in the renderer: a shader field renamed (`half`
+is a type in the Metal Shading Language), and the texture limit raised to
+the adapter's, since a window on a 2x display is wider than the default
+2048 pixels. Expect the same kind of thing from a backend that is new.
 
 Also expect to touch `backend_preference()` in the renderer if a backend
 misbehaves (`WGPU_BACKEND=metal|vulkan|gl` forces one for testing).
 
 ## Platform notes
 
-**macOS.** AppKit through the `objc2` crates: `NSApplication`, an `NSWindow`
-with a layer-backed `NSView` (wgpu wants a view whose layer is a
-`CAMetalLayer`; `raw-window-handle`'s `AppKitWindowHandle` takes the
-`NSView` pointer). `NSStatusItem` for the menu-bar icon, `NSOpenPanel` for
-pickers, `NSPasteboard` for the clipboard, `SMAppService` for start on login,
-`NSTextInputClient` or `keyDown:`/`insertText:` for typing. A real Mac app
-also wants a main menu (Ferrite / File / Edit / Window) and an `Info.plist`
-declaring `.torrent` and `magnet:` handling; packaging as `Ferrite.app` and
-signing are part of the job.
+**macOS** (`apps/macos`). AppKit through the `objc2` crates. `window.rs`
+has the three classes there are: an `NSView` that takes the input and that
+the surface is drawn in (`AppKitWindowHandle` takes the `NSView` pointer,
+and wgpu puts its own `CAMetalLayer` in the view's layer), an `NSWindow`,
+and one delegate for the application, the window and the menus. They keep
+no state and call into `app.rs`, which is the Windows `app.rs` in AppKit's
+terms. Where it differs from Windows:
+
+- A frame is asked for with `setNeedsDisplay` and drawn in `updateLayer`,
+  and only while some of the window can be seen (`occlusionState`). wgpu
+  waits without a time limit for something to draw into, and a window that
+  is hidden gets nothing.
+- Panels, alerts and menus run an event loop of their own, so AppKit calls
+  back into the shell while it is in the middle of something. The app state
+  is in a `RefCell` that is never held across a call into AppKit (`with_app`).
+- Shortcuts are items of the menu bar (Ferrite / File / Edit / Torrent /
+  Window), not key handling: Cmd+O, Cmd+V, Cmd+A, Cmd+F and Cmd+, arrive as
+  actions.
+- Text for a field comes through `NSTextInputClient`: `keyDown:` hands the
+  key to the view's input context first and goes on with it only if it
+  comes back as a command (Return, an arrow, Escape). The view draws its
+  own fields and does not say where the caret is, so a composition is not
+  shown while it lasts, a held key repeats instead of offering accents
+  (`ApplePressAndHoldEnabled` is registered as off), and an input method
+  gets the corner of the window for its candidates.
+- Torrent in the menu bar is the context menu of the list again, built from
+  the same table, because that is where a Mac user looks for a command. Its
+  items are disabled without a selection and while something covers the
+  list, and Category is filled each time it opens (`menuNeedsUpdate:`).
+- To AppKit a window hidden behind the menu-bar icon is a closed one. The
+  shell therefore quits from `windowWillClose:` and not through
+  `applicationShouldTerminateAfterLastWindowClosed:`.
+- Single instance is a lock file and a distributed notification; the worker
+  thread's answers come back through the main dispatch queue; start on login
+  is a LaunchAgent in `~/Library/LaunchAgents`, which works for a bare
+  binary too.
+- `apps/macos/bundle.sh` makes `Ferrite.app`, with the icon drawn from
+  `ferrite.svg` and an `Info.plist` that declares `.torrent` and `magnet:`
+  handling. It signs ad hoc; giving the app to others takes a Developer ID
+  and notarization, as the script says.
 
 **Linux.** Decide between a toolkit window (GTK4, as Ghostty does) and raw
 Wayland/X11. Either way: a Vulkan surface with a GL fallback, portal-based

@@ -28,7 +28,8 @@ struct Inst {
 struct VOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) local: vec2<f32>,
-    @location(1) half: vec2<f32>,
+    // Not `half`: that is a type name in the Metal Shading Language.
+    @location(1) half_size: vec2<f32>,
     @location(2) color: vec4<f32>,
     @location(3) border_color: vec4<f32>,
     @location(4) rb: vec2<f32>,
@@ -47,7 +48,7 @@ fn vs(@builtin(vertex_index) vi: u32, i: Inst) -> VOut {
     var out: VOut;
     out.pos = vec4<f32>(p.x / i.params.z * 2.0 - 1.0, 1.0 - p.y / i.params.w * 2.0, 0.0, 1.0);
     out.local = (c - 0.5) * i.rect.zw + grow;
-    out.half = i.rect.zw * 0.5;
+    out.half_size = i.rect.zw * 0.5;
     out.color = i.color;
     out.border_color = i.border_color;
     out.rb = i.params.xy;
@@ -56,8 +57,8 @@ fn vs(@builtin(vertex_index) vi: u32, i: Inst) -> VOut {
 
 @fragment
 fn fs(in: VOut) -> @location(0) vec4<f32> {
-    let r = min(in.rb.x, min(in.half.x, in.half.y));
-    let q = abs(in.local) - in.half + vec2<f32>(r);
+    let r = min(in.rb.x, min(in.half_size.x, in.half_size.y));
+    let q = abs(in.local) - in.half_size + vec2<f32>(r);
     let d = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
     let coverage = 1.0 - smoothstep(-0.5, 0.5, d);
     var col = in.color;
@@ -111,7 +112,8 @@ pub struct Canvas {
     scratch: Vec<Instance>,
 
     fonts: FontSystem,
-    icon_family: &'static str,
+    /// The weight `Font::Semibold` is drawn in.
+    semibold: Weight,
     swash: SwashCache,
     atlas: TextAtlas,
     viewport: Viewport,
@@ -130,6 +132,12 @@ const UI_FAMILY: &str = "Segoe UI";
 const UI_FAMILY: &str = "Helvetica Neue";
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 const UI_FAMILY: &str = "Cantarell";
+
+/// The icons the UI draws, the same on every platform: a subset of Fluent
+/// System Icons at the code points `ferrite_ui` uses. `fonts/subset.py`
+/// builds it.
+const ICON_FONT: &[u8] = include_bytes!("../fonts/ferrite-icons.ttf");
+const ICON_FAMILY: &str = "Ferrite Icons";
 
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -175,7 +183,7 @@ impl Canvas {
                     continue;
                 }
             };
-            let (device, queue) = match pollster::block_on(adapter.request_device(&device_descriptor())) {
+            let (device, queue) = match pollster::block_on(adapter.request_device(&device_descriptor(&adapter))) {
                 Ok(dq) => dq,
                 Err(e) => {
                     last_error = err(e);
@@ -217,7 +225,7 @@ impl Canvas {
                     continue;
                 }
             };
-            let Ok((device, queue)) = pollster::block_on(adapter.request_device(&device_descriptor())) else {
+            let Ok((device, queue)) = pollster::block_on(adapter.request_device(&device_descriptor(&adapter))) else {
                 continue;
             };
             let format = wgpu::TextureFormat::Rgba8Unorm;
@@ -285,9 +293,9 @@ impl Canvas {
         let instance_capacity = 1024;
         let instances = Self::instance_buffer(&device, instance_capacity);
 
-        let fonts = FontSystem::new();
-        let has = |name: &str| fonts.db().faces().any(|f| f.families.iter().any(|(n, _)| n == name));
-        let icon_family = if has("Segoe Fluent Icons") { "Segoe Fluent Icons" } else { "Segoe MDL2 Assets" };
+        let mut fonts = FontSystem::new();
+        fonts.db_mut().load_font_data(ICON_FONT.to_vec());
+        let semibold = semibold_weight(&fonts);
         let cache = Cache::new(&device);
         let viewport = Viewport::new(&device, &cache);
         let mut atlas = TextAtlas::with_color_mode(&device, &queue, &cache, format, glyphon::ColorMode::Web);
@@ -305,7 +313,7 @@ impl Canvas {
             instance_capacity,
             scratch: Vec::new(),
             fonts,
-            icon_family,
+            semibold,
             swash: SwashCache::new(),
             atlas,
             viewport,
@@ -383,8 +391,8 @@ impl Canvas {
         let metrics = Metrics::new(size, if icon { size } else { (size * 1.3).round() });
         let attrs = match t.font {
             Font::Regular => Attrs::new().family(Family::Name(UI_FAMILY)),
-            Font::Semibold => Attrs::new().family(Family::Name(UI_FAMILY)).weight(Weight::SEMIBOLD),
-            Font::Icon => Attrs::new().family(Family::Name(self.icon_family)),
+            Font::Semibold => Attrs::new().family(Family::Name(UI_FAMILY)).weight(self.semibold),
+            Font::Icon => Attrs::new().family(Family::Name(ICON_FAMILY)),
         };
         let max = t.rect.w * scale;
         let (mut buffer, mut width) = Self::shape_line(&mut self.fonts, &t.text, &attrs, metrics);
@@ -608,6 +616,22 @@ fn bounds(r: &Rect, scale: f32) -> TextBounds {
     }
 }
 
+/// The weight to draw `Font::Semibold` in. The text engine only takes a face
+/// of exactly the weight asked for; anything else is drawn in whatever other
+/// family has one. Not every UI font comes in semibold (Helvetica Neue goes
+/// from medium to bold), so settle for the nearest weight the family has.
+fn semibold_weight(fonts: &FontSystem) -> Weight {
+    let has = |weight: Weight| {
+        fonts.db().faces().any(|f| {
+            f.weight == weight
+                && f.style == glyphon::Style::Normal
+                && f.stretch == glyphon::Stretch::Normal
+                && f.families.iter().any(|(name, _)| name == UI_FAMILY)
+        })
+    };
+    [Weight::SEMIBOLD, Weight::MEDIUM, Weight::BOLD].into_iter().find(|w| has(*w)).unwrap_or(Weight::NORMAL)
+}
+
 /// Backends to try, best first. One at a time: probing every backend up
 /// front costs startup time and memory for drivers we would never pick.
 /// On Windows, Vulkan drivers initialise faster and commit far less memory
@@ -627,10 +651,12 @@ fn backend_preference() -> Vec<wgpu::Backends> {
 }
 
 /// A 2D UI needs a few megabytes of GPU memory; ask the allocator to stay small.
-fn device_descriptor() -> wgpu::DeviceDescriptor<'static> {
+fn device_descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'static> {
     wgpu::DeviceDescriptor {
         label: Some("ferrite"),
-        required_limits: wgpu::Limits::downlevel_defaults(),
+        // The downlevel limits cap textures, and with them the window, at
+        // 2048 pixels: less than a default window on a high-DPI display.
+        required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
         memory_hints: wgpu::MemoryHints::MemoryUsage,
         ..Default::default()
     }

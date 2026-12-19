@@ -382,6 +382,9 @@ pub(crate) struct Torrent {
     pub save_dir: PathBuf,
     pub state: Mutex<State>,
     pub control: watch::Sender<Control>,
+    /// Whether the resume data last said paused. `Control::Stop` takes the
+    /// place of `Pause` in `control`, and this is what remembers it.
+    paused: AtomicBool,
     /// Flips to true when the last piece is verified.
     pub complete: watch::Sender<bool>,
     /// Indices of newly verified pieces, fanned out to every peer task.
@@ -459,6 +462,7 @@ impl Torrent {
             save_dir,
             state: Mutex::new(state),
             control: watch::Sender::new(if paused { Control::Pause } else { Control::Run }),
+            paused: AtomicBool::new(paused),
             complete: watch::Sender::new(complete),
             have_tx: broadcast::channel(1024).0,
             removed: AtomicBool::new(false),
@@ -498,7 +502,18 @@ impl Torrent {
             }
         }
         d.insert(b"save_path".to_vec(), self.save_dir.to_string_lossy().as_ref().into());
-        d.insert(b"paused".to_vec(), Value::Int((*self.control.borrow() == Control::Pause) as i64));
+        // Stopping ends the task, at shutdown for one; it is not the user
+        // pausing or resuming, and the save that follows it must not forget
+        // a pause. Every such choice is saved when it is made.
+        let paused = match *self.control.borrow() {
+            Control::Stop => self.paused.load(Ordering::Relaxed),
+            control => {
+                let paused = control == Control::Pause;
+                self.paused.store(paused, Ordering::Relaxed);
+                paused
+            }
+        };
+        d.insert(b"paused".to_vec(), Value::Int(paused as i64));
         d.insert(b"uploaded".to_vec(), Value::Int(self.uploaded.load(Ordering::Relaxed) as i64));
         d.insert(b"seed_time".to_vec(), Value::Int(self.seed_secs.load(Ordering::Relaxed) as i64));
         let path = dir.join(format!("{}.resume", hex(&self.meta.info_hash)));

@@ -57,7 +57,7 @@ pub fn format_state(t: &TorrentStatus) -> String {
         TorrentState::Seeding => "Seeding".into(),
         TorrentState::Queued => "Queued".into(),
         TorrentState::Moving => "Moving".into(),
-        TorrentState::Paused if t.completed == t.total_size => "Completed".into(),
+        TorrentState::Paused if t.total_size > 0 && t.completed == t.total_size => "Completed".into(),
         TorrentState::Paused => "Paused".into(),
         TorrentState::Error => match &t.error {
             Some(e) => format!("Error: {e}"),
