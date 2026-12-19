@@ -262,18 +262,18 @@ struct Col {
 }
 
 const COLS: [Col; 12] = [
-    Col { id: ColId::Num, title: "#", width: 44.0, align: Align::Right },
+    Col { id: ColId::Num, title: "#", width: 46.0, align: Align::Right },
     Col { id: ColId::Name, title: "Name", width: 0.0, align: Align::Left },
     Col { id: ColId::Size, title: "Size", width: 80.0, align: Align::Right },
-    Col { id: ColId::Progress, title: "Progress", width: 150.0, align: Align::Left },
-    Col { id: ColId::Status, title: "Status", width: 124.0, align: Align::Left },
-    Col { id: ColId::Category, title: "Category", width: 104.0, align: Align::Left },
-    Col { id: ColId::Tags, title: "Tags", width: 112.0, align: Align::Left },
-    Col { id: ColId::Peers, title: "Peers", width: 70.0, align: Align::Right },
+    Col { id: ColId::Progress, title: "Progress", width: 138.0, align: Align::Left },
+    Col { id: ColId::Status, title: "Status", width: 134.0, align: Align::Left },
+    Col { id: ColId::Category, title: "Category", width: 100.0, align: Align::Left },
+    Col { id: ColId::Tags, title: "Tags", width: 106.0, align: Align::Left },
+    Col { id: ColId::Peers, title: "Peers", width: 72.0, align: Align::Right },
     Col { id: ColId::Down, title: "Down", width: 90.0, align: Align::Right },
     Col { id: ColId::Up, title: "Up", width: 90.0, align: Align::Right },
-    Col { id: ColId::Eta, title: "ETA", width: 72.0, align: Align::Right },
-    Col { id: ColId::Ratio, title: "Ratio", width: 56.0, align: Align::Right },
+    Col { id: ColId::Eta, title: "ETA", width: 78.0, align: Align::Right },
+    Col { id: ColId::Ratio, title: "Ratio", width: 58.0, align: Align::Right },
 ];
 const COL_NAME: usize = 1;
 const MIN_NAME_W: f32 = 220.0;
