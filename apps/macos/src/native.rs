@@ -10,9 +10,9 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{ClassType, MainThreadMarker};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
-    NSApplication, NSButton, NSControlStateValueOn, NSModalResponseOK, NSOpenPanel, NSPasteboard,
-    NSPasteboardTypeString, NSWorkspace,
+    NSAboutPanelOptionVersion, NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSAppearance, NSAppearanceNameAqua,
+    NSAppearanceNameDarkAqua, NSApplication, NSButton, NSControlStateValueOn, NSModalResponseOK, NSOpenPanel,
+    NSPasteboard, NSPasteboardTypeString, NSWorkspace,
 };
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString, NSURL, NSUserDefaults};
 use objc2_uniform_type_identifiers::UTType;
@@ -40,6 +40,16 @@ pub fn repeat_held_keys() {
     let off: &AnyObject = &off;
     let defaults = NSDictionary::from_slices(&[&*key], &[off]);
     unsafe { NSUserDefaults::standardUserDefaults().registerDefaults(&defaults) };
+}
+
+/// The standard About panel. The bundle has one version, not a version and
+/// a build number, and the panel would show it twice: "Version 0.1.0
+/// (0.1.0)". With an empty build it leaves the brackets out.
+pub fn about() {
+    let build = ns("");
+    let build: &AnyObject = &build;
+    let options = NSDictionary::from_slices(&[unsafe { NSAboutPanelOptionVersion }], &[build]);
+    unsafe { NSApplication::sharedApplication(mtm()).orderFrontStandardAboutPanelWithOptions(&options) };
 }
 
 fn path_of(url: &NSURL) -> Option<String> {

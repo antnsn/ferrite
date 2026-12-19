@@ -492,6 +492,12 @@ define_class!(
             app::command(Command::AddMagnet);
         }
 
+        /// Ferrite > About Ferrite.
+        #[unsafe(method(showAbout:))]
+        fn show_about(&self, _sender: Option<&AnyObject>) {
+            native::about();
+        }
+
         /// Ferrite > Settings…
         #[unsafe(method(showSettings:))]
         fn show_settings(&self, _sender: Option<&AnyObject>) {

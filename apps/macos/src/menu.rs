@@ -88,7 +88,7 @@ pub fn install(app: &NSApplication, categories: &ProtocolObject<dyn NSMenuDelega
     let bar = NSMenu::new(mtm);
 
     let ferrite = submenu(&bar, APP_NAME);
-    item(&ferrite, &format!("About {APP_NAME}"), sel!(orderFrontStandardAboutPanel:), "");
+    item(&ferrite, &format!("About {APP_NAME}"), sel!(showAbout:), "");
     separator(&ferrite);
     item(&ferrite, "Settings…", sel!(showSettings:), ",");
     separator(&ferrite);
