@@ -11,8 +11,9 @@ use ferrite_engine::{InfoHash, TorrentState, TorrentStatus};
 use serde_json::Value;
 
 use crate::dialog::{AddDialog, DialogAction};
+use crate::edit::TextEdit;
 use crate::panels::{Panel, PanelEvent, Request, Tag};
-use crate::scene::{Align, Font, Rect, Rgba, Scene, Text};
+use crate::scene::{Align, Edited, Font, Rect, Rgba, Scene, Text};
 use crate::settings::{PageAction, SettingsPage};
 use crate::sheet::SheetEvent;
 use crate::{format_eta, format_rate, format_size, format_state};
@@ -123,6 +124,12 @@ impl Theme {
     /// comfortably (about 3:1); this ink is 5:1 or better in both themes.
     pub fn on_accent(&self) -> Rgba {
         Rgba::hex(0x1B0E08)
+    }
+
+    /// Behind selected text in a field: the accent, thin enough that the
+    /// text on it keeps its contrast.
+    pub fn selection(&self) -> Rgba {
+        self.accent.alpha(if self.dark { 96 } else { 72 })
     }
 }
 
@@ -235,6 +242,9 @@ pub enum Key {
     Enter,
     Backspace,
     Tab,
+    Left,
+    Right,
+    Delete,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -374,7 +384,9 @@ pub struct View {
     /// Only torrents with this tag.
     tag: Option<String>,
     /// Only torrents whose name contains this, whatever the case.
-    search: String,
+    search: TextEdit,
+    /// Where the renderer last drew the caret of the field being edited.
+    caret: Option<Rect>,
     search_focus: bool,
     labels: HashMap<InfoHash, Labels>,
     categories: Vec<String>,
@@ -418,7 +430,8 @@ impl View {
             filter: Filter::All,
             category: None,
             tag: None,
-            search: String::new(),
+            search: TextEdit::default(),
+            caret: None,
             search_focus: false,
             labels: HashMap::new(),
             categories: Vec::new(),
@@ -593,11 +606,71 @@ impl View {
         if !self.search_focus {
             return false;
         }
-        let before = self.search.len();
-        self.search.extend(text.chars().filter(|c| !c.is_control()).take(200));
-        self.scroll = 0.0;
-        self.rebuild_order();
-        self.search.len() != before
+        let changed = self.search.insert(text, 200);
+        self.edit_changed();
+        changed
+    }
+
+    // ---- the text field being edited --------------------------------------
+
+    /// The text being edited, whichever field it is in.
+    fn active_edit(&mut self) -> Option<&mut TextEdit> {
+        if let Some(d) = &mut self.dialog {
+            return d.edit_mut();
+        }
+        if let Some(p) = &mut self.panel {
+            return p.sheet_mut().edit_mut();
+        }
+        match &mut self.page {
+            Some(p) => p.edit_mut(),
+            None => self.search_focus.then_some(&mut self.search),
+        }
+    }
+
+    /// The text being edited may have changed: let its owner catch up.
+    fn edit_changed(&mut self) {
+        if let Some(d) = &mut self.dialog {
+            d.sync();
+        } else if self.panel.is_none() && self.page.is_none() && self.search_focus {
+            self.scroll = 0.0;
+            self.rebuild_order();
+        }
+    }
+
+    /// The selected text of the field being edited, for Copy.
+    pub fn selected_text(&self) -> Option<String> {
+        let edit = if let Some(d) = &self.dialog {
+            d.edit()
+        } else if let Some(p) = &self.panel {
+            p.sheet().edit()
+        } else if let Some(p) = &self.page {
+            p.edit()
+        } else {
+            self.search_focus.then_some(&self.search)
+        };
+        edit.and_then(|e| e.selection()).map(str::to_string)
+    }
+
+    /// Take the selected text out of the field being edited, for Cut.
+    pub fn cut_text(&mut self) -> Option<String> {
+        let cut = self.active_edit()?.cut();
+        self.edit_changed();
+        cut
+    }
+
+    /// What the renderer found while drawing the field being edited (see
+    /// `Canvas::edited`). Returns true if the view needs repainting: the
+    /// pointer was put somewhere in the text and the caret has moved there.
+    pub fn edited(&mut self, edited: Option<Edited>) -> bool {
+        self.caret = edited.map(|e| e.caret);
+        let Some(at) = edited.and_then(|e| e.hit) else { return false };
+        self.active_edit().is_some_and(|e| e.hit(at))
+    }
+
+    /// Where the caret of the field being edited is, in logical pixels,
+    /// once it has been drawn: where an input method puts its window.
+    pub fn caret(&self) -> Option<Rect> {
+        self.caret.filter(|_| self.wants_text())
     }
 
     // ---- panels ----------------------------------------------------------
@@ -949,7 +1022,7 @@ impl View {
     }
 
     fn rebuild_order(&mut self) {
-        let needle = self.search.trim().to_lowercase();
+        let needle = self.search.text().trim().to_lowercase();
         let mut order: Vec<usize> = (0..self.data.len())
             .filter(|&i| {
                 let t = &self.data[i];
@@ -1038,13 +1111,15 @@ impl View {
 
     /// Returns true if the view needs repainting.
     pub fn mouse_move(&mut self, x: f32, y: f32) -> bool {
+        // With the button held in a text field, moving selects.
+        let selecting = self.active_edit().is_some_and(|e| e.drag(x));
         if self.page.is_some() || self.dialog.is_some() || self.panel.is_some() {
             self.mouse = Some((x, y));
             return true;
         }
         let before = self.mouse.map(|(x, y)| self.hit(x, y));
         self.mouse = Some((x, y));
-        before != Some(self.hit(x, y))
+        selecting || before != Some(self.hit(x, y))
     }
 
     pub fn mouse_leave(&mut self) -> bool {
@@ -1053,19 +1128,34 @@ impl View {
         had
     }
 
+    /// After a press went to whatever is showing: Shift extends the
+    /// selection of a text field, a double click selects all of it.
+    fn pressed_in_edit(&mut self, mods: Modifiers, double: bool) {
+        if let Some(e) = self.active_edit() {
+            if double {
+                e.select_all();
+            } else if mods.shift {
+                e.extend_press();
+            }
+        }
+    }
+
     pub fn mouse_down(&mut self, x: f32, y: f32, button: MouseButton, mods: Modifiers, double: bool) -> Action {
         self.mouse = Some((x, y));
         if let Some(d) = &mut self.dialog {
             if button == MouseButton::Right {
                 return Action::None;
             }
-            return Self::dialog_action(d.mouse_down(self.width, self.height, x, y));
+            let action = Self::dialog_action(d.mouse_down(self.width, self.height, x, y));
+            self.pressed_in_edit(mods, double);
+            return action;
         }
         if let Some(p) = &mut self.panel {
             if button == MouseButton::Right {
                 return Action::None;
             }
             let ev = p.sheet_mut().mouse_down(self.width, self.height, x, y);
+            self.pressed_in_edit(mods, double);
             return self.panel_event(ev);
         }
         let (toolbar, side, area) = (self.toolbar(), self.sidebar(), self.page_area());
@@ -1074,10 +1164,15 @@ impl View {
                 return Action::None;
             }
             let action = p.mouse_down(toolbar, side, area, x, y);
+            self.pressed_in_edit(mods, double);
             return self.page_action(action);
         }
         let hit = self.hit(x, y);
         self.search_focus = hit == Hit::Search && button == MouseButton::Left;
+        if self.search_focus {
+            self.search.press(x, false);
+            self.pressed_in_edit(mods, double);
+        }
         if button == MouseButton::Right {
             return match hit {
                 Hit::Row(i) => {
@@ -1128,6 +1223,9 @@ impl View {
 
     /// Buttons, filters and headers act on release, like native controls.
     pub fn mouse_up(&mut self, x: f32, y: f32) -> Action {
+        if let Some(e) = self.active_edit() {
+            e.release();
+        }
         if let Some(d) = &mut self.dialog {
             return Self::dialog_action(d.mouse_up(self.width, self.height, x, y));
         }
@@ -1222,6 +1320,12 @@ impl View {
     }
 
     pub fn key(&mut self, key: Key, mods: Modifiers) -> Action {
+        // A text field takes the keys that edit it; the rest go on to
+        // whatever owns the field. Up and Down stay with the list.
+        if !matches!(key, Key::Up | Key::Down) && self.active_edit().is_some_and(|e| e.key(key, mods)) {
+            self.edit_changed();
+            return Action::Redraw;
+        }
         if let Some(d) = &mut self.dialog {
             return Self::dialog_action(d.key(key));
         }
@@ -1235,13 +1339,8 @@ impl View {
         }
         if self.search_focus {
             match key {
-                Key::Backspace => {
-                    self.search.pop();
-                    self.rebuild_order();
-                    return Action::Redraw;
-                }
                 Key::Escape => {
-                    self.search.clear();
+                    self.search.set("");
                     self.search_focus = false;
                     self.rebuild_order();
                     return Action::Redraw;
@@ -1277,7 +1376,7 @@ impl View {
             Key::PageDown => current.map_or(n - 1, |c| (c + page).min(n - 1)),
             Key::Home => 0,
             Key::End => n - 1,
-            Key::Enter | Key::Backspace | Key::Tab => return Action::None,
+            Key::Enter | Key::Backspace | Key::Tab | Key::Left | Key::Right | Key::Delete => return Action::None,
         };
         match (mods.shift, current) {
             (true, Some(c)) => {
@@ -1371,7 +1470,7 @@ impl View {
         if self.order.is_empty() {
             let (title, hint) = if self.data.is_empty() {
                 ("No torrents yet", NO_TORRENTS_HINT)
-            } else if !self.search.trim().is_empty() {
+            } else if !self.search.text().trim().is_empty() {
                 ("Nothing found", "No torrent's name contains what you searched for")
             } else {
                 ("Nothing here", "No torrents match this filter")
@@ -1417,7 +1516,7 @@ impl View {
                 };
                 let align = if col.id == ColId::Progress { Align::Right } else { col.align };
                 if !text.is_empty() {
-                    s.texts.push(Text { text, rect, clip: Some(list), size: TEXT, color: tint, font: Font::Regular, align });
+                    s.texts.push(Text { text, rect, clip: Some(list), size: TEXT, color: tint, font: Font::Regular, align, caret: None });
                 }
             }
         }
@@ -1468,7 +1567,7 @@ impl View {
                 continue;
             }
             let text = |s: &mut Scene, text: String, rect: Rect, size: f32, color: Rgba, font: Font, align: Align| {
-                s.texts.push(Text { text, rect, clip: Some(side), size, color, font, align });
+                s.texts.push(Text { text, rect, clip: Some(side), size, color, font, align, caret: None });
             };
             let (label, glyph, active, count) = match row {
                 Side::Heading(title) => {
@@ -1548,18 +1647,11 @@ impl View {
             s.stroke(field, th.track.alpha(th.track.3 / 2), 8.0, if self.search_focus { 1.5 } else { 1.0 }, border);
             s.text(icon::SEARCH, Rect::new(field.x + 8.0, field.y, 20.0, field.h), 12.0, th.text_dim, Font::Icon, Align::Center);
             let inner = Rect::new(field.x + 34.0, field.y, field.w - 44.0, field.h);
-            let (shown, color) = match (self.search_focus, self.search.is_empty()) {
-                (true, _) => {
-                    // Keep the caret end visible when the text overflows.
-                    let fit = ((inner.w / 7.2) as usize).saturating_sub(2).max(4);
-                    let count = self.search.chars().count();
-                    let tail: String = self.search.chars().skip(count.saturating_sub(fit)).collect();
-                    (format!("{}{tail}|", if count > fit { "…" } else { "" }), th.text)
-                }
-                (false, true) => ("Search".to_string(), th.text_dim),
-                (false, false) => (self.search.clone(), th.text),
-            };
-            s.text(shown, inner, TEXT, color, Font::Regular, Align::Left);
+            match (self.search_focus, self.search.is_empty()) {
+                (true, _) => s.edit(self.search.text(), inner, None, TEXT, th.text, Align::Left, self.search.caret(th.text, th.selection())),
+                (false, true) => s.text("Search", inner, TEXT, th.text_dim, Font::Regular, Align::Left),
+                (false, false) => s.text(self.search.text(), inner, TEXT, th.text, Font::Regular, Align::Left),
+            }
         }
     }
 

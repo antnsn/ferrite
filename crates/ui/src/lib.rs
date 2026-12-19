@@ -3,6 +3,7 @@
 //! per-OS apps only host the GPU surface and provide native chrome.
 
 pub mod dialog;
+pub mod edit;
 pub mod panels;
 pub mod scene;
 pub mod settings;

@@ -74,8 +74,37 @@ pub enum Align {
     Right,
 }
 
+/// The caret and the selection of a text being edited. `at` and `anchor`
+/// are byte offsets into the text; the selection lies between them.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Caret {
+    pub at: usize,
+    pub anchor: usize,
+    pub color: Rgba,
+    pub selection: Rgba,
+    /// A point the pointer was put at: its x in logical pixels, and whether
+    /// it extends the selection. The renderer answers with the character
+    /// there, see [`Edited`].
+    pub point: Option<(f32, bool)>,
+}
+
+/// What the renderer found out about the text being edited while drawing
+/// it: the view cannot measure text itself.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Edited {
+    /// Where the caret was drawn, in logical pixels: for the platform's
+    /// text input to put its own windows at.
+    pub caret: Rect,
+    /// The byte offset of the character boundary nearest [`Caret::point`].
+    pub hit: Option<usize>,
+}
+
 /// One line of text, vertically centered in `rect`, ellipsized to its
 /// width and clipped to `rect` (and `clip`, if set).
+///
+/// With a `caret` it is a text being edited: it is not ellipsized but
+/// scrolled sideways to keep the caret in view, and the renderer draws the
+/// caret and the selection.
 #[derive(Clone, Debug)]
 pub struct Text {
     pub text: String,
@@ -85,6 +114,7 @@ pub struct Text {
     pub color: Rgba,
     pub font: Font,
     pub align: Align,
+    pub caret: Option<Caret>,
 }
 
 #[derive(Clone, Debug)]
@@ -114,7 +144,15 @@ impl Scene {
     pub fn text(&mut self, text: impl Into<String>, rect: Rect, size: f32, color: Rgba, font: Font, align: Align) {
         let text = text.into();
         if !text.is_empty() && rect.w > 0.0 {
-            self.texts.push(Text { text, rect, clip: None, size, color, font, align });
+            self.texts.push(Text { text, rect, clip: None, size, color, font, align, caret: None });
+        }
+    }
+
+    /// A text being edited. Unlike [`Scene::text`] it is there when empty:
+    /// the caret still shows.
+    pub fn edit(&mut self, text: impl Into<String>, rect: Rect, clip: Option<Rect>, size: f32, color: Rgba, align: Align, caret: Caret) {
+        if rect.w > 0.0 {
+            self.texts.push(Text { text: text.into(), rect, clip, size, color, font: Font::Regular, align, caret: Some(caret) });
         }
     }
 }

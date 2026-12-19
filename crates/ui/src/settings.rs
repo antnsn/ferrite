@@ -8,8 +8,9 @@
 
 use ferrite_config::{Config, FIELDS, Field, Kind, SECTIONS};
 
+use crate::edit::TextEdit;
 use crate::scene::{Align, Font, Rect, Rgba, Scene, Text};
-use crate::view::{Key, Theme};
+use crate::view::{Key, Modifiers, Theme};
 
 const ROW_H: f32 = 66.0;
 const NAV_ROW_H: f32 = 34.0;
@@ -20,7 +21,6 @@ const FIELD_H: f32 = 32.0;
 const TEXT: f32 = 13.0;
 const TEXT_SMALL: f32 = 12.0;
 /// Rough advance of one character at 13 px, for fitting text being edited.
-const CHAR_W: f32 = 7.2;
 
 mod icon {
     pub const BACK: char = '\u{E72B}';
@@ -59,7 +59,7 @@ enum Hit {
 
 struct Edit {
     field: usize,
-    text: String,
+    text: TextEdit,
 }
 
 pub struct SettingsPage {
@@ -288,7 +288,7 @@ impl SettingsPage {
     fn commit(&mut self) -> PageAction {
         let Some(edit) = self.edit.take() else { return PageAction::None };
         let f = &FIELDS[edit.field];
-        let mut text = edit.text.trim().to_string();
+        let mut text = edit.text.text().trim().to_string();
         if text.is_empty() && matches!(f.kind, Kind::Int { .. } | Kind::Float { .. }) {
             text = "0".into();
         }
@@ -306,8 +306,9 @@ impl SettingsPage {
         // finishes the edit in progress.
         if let Hit::Control(i) = hit {
             if FIELDS[i].kind != Kind::Bool {
-                if self.edit.as_ref().is_some_and(|e| e.field == i) {
-                    return PageAction::None;
+                if let Some(e) = self.edit.as_mut().filter(|e| e.field == i) {
+                    e.text.press(x, false);
+                    return PageAction::Redraw;
                 }
                 let done = self.commit();
                 let mut text = self.config.get(FIELDS[i].key).unwrap_or_default();
@@ -315,6 +316,8 @@ impl SettingsPage {
                 if text == "0" && matches!(FIELDS[i].kind, Kind::Int { zero: Some(_), .. }) {
                     text.clear();
                 }
+                let mut text = TextEdit::new(text);
+                text.press(x, false);
                 self.edit = Some(Edit { field: i, text });
                 return if done == PageAction::None { PageAction::Redraw } else { done };
             }
@@ -373,32 +376,47 @@ impl SettingsPage {
                 PageAction::None => PageAction::Redraw,
                 done => done,
             },
-            (Key::Backspace, Some(edit)) => {
-                edit.text.pop();
-                PageAction::Redraw
+            // The view sends editing keys to `edit_mut` itself, with their
+            // modifiers; this is for a caller that does not.
+            (key, Some(edit)) => {
+                if edit.text.key(key, Modifiers::default()) { PageAction::Redraw } else { PageAction::None }
             }
             _ => PageAction::None,
         }
+    }
+
+    /// The text being edited, for the keys and the pointer that edit it.
+    pub fn edit_mut(&mut self) -> Option<&mut TextEdit> {
+        self.edit.as_mut().map(|e| &mut e.text)
+    }
+
+    pub fn edit(&self) -> Option<&TextEdit> {
+        self.edit.as_ref().map(|e| &e.text)
     }
 
     /// Typed or pasted text for the field being edited.
     pub fn text_input(&mut self, text: &str) -> bool {
         let Some(edit) = &mut self.edit else { return false };
         let kind = FIELDS[edit.field].kind;
-        let before = edit.text.len();
-        for c in text.chars().filter(|c| !c.is_control()) {
-            let ok = match kind {
+        // Only what the kind of value can hold, and one separator at most.
+        let mut separated = match kind {
+            Kind::Float { .. } => edit.text.text().contains(['.', ',']),
+            Kind::Time => edit.text.text().contains(':'),
+            _ => false,
+        };
+        let typed: String = text
+            .chars()
+            .filter(|&c| match kind {
                 Kind::Int { .. } => c.is_ascii_digit(),
-                Kind::Float { .. } => c.is_ascii_digit() || ((c == '.' || c == ',') && !edit.text.contains(['.', ','])),
-                Kind::Time => c.is_ascii_digit() || (c == ':' && !edit.text.contains(':')),
+                Kind::Float { .. } | Kind::Time => {
+                    let separator = if matches!(kind, Kind::Time) { c == ':' } else { c == '.' || c == ',' };
+                    c.is_ascii_digit() || (separator && !std::mem::replace(&mut separated, true))
+                }
                 _ => true,
-            };
-            let limit = if matches!(kind, Kind::Path | Kind::Text) { 1024 } else { 9 };
-            if ok && edit.text.chars().count() < limit {
-                edit.text.push(c);
-            }
-        }
-        edit.text.len() != before
+            })
+            .collect();
+        let limit = if matches!(kind, Kind::Path | Kind::Text) { 1024 } else { 9 };
+        edit.text.insert(&typed, limit)
     }
 
     // ---- painting --------------------------------------------------------
@@ -441,7 +459,7 @@ impl SettingsPage {
         let a = if hot { 2 } else { 1 };
         s.fill(r, th.hover.alpha(th.hover.3.saturating_mul(a)), 7.0);
         let mut text = |text: String, rect: Rect, size: f32, font: Font, align: Align| {
-            s.texts.push(Text { text, rect, clip: Some(clip), size, color: th.text, font, align });
+            s.texts.push(Text { text, rect, clip: Some(clip), size, color: th.text, font, align, caret: None });
         };
         text(glyph.to_string(), Rect::new(r.x + 8.0, r.y, 18.0, r.h), 12.0, Font::Icon, Align::Center);
         text(label.to_string(), Rect::new(r.x + 30.0, r.y, r.w - 36.0, r.h), TEXT_SMALL, Font::Regular, Align::Left);
@@ -451,7 +469,7 @@ impl SettingsPage {
         let c = self.content(area);
         let clipped = |s: &mut Scene, text: String, rect: Rect, size: f32, color: Rgba, font: Font, align: Align| {
             if !text.is_empty() && rect.w > 0.0 {
-                s.texts.push(Text { text, rect, clip: Some(area), size, color, font, align });
+                s.texts.push(Text { text, rect, clip: Some(area), size, color, font, align, caret: None });
             }
         };
         clipped(
@@ -530,18 +548,11 @@ impl SettingsPage {
                     let inner = control.inset(10.0, 0.0);
                     let numeric = !matches!(f.kind, Kind::Path | Kind::Text);
                     let align = if numeric { Align::Right } else { Align::Left };
-                    let (shown, color) = match (editing, f.kind) {
-                        (Some(edit), _) => {
-                            // Keep the caret end visible when the text overflows.
-                            let fit = ((inner.w / CHAR_W) as usize).saturating_sub(2).max(4);
-                            let count = edit.text.chars().count();
-                            let tail: String = edit.text.chars().skip(count.saturating_sub(fit)).collect();
-                            (format!("{}{tail}|", if count > fit { "…" } else { "" }), th.text)
-                        }
-                        (None, Kind::Int { zero: Some(zero), .. }) if value == "0" => (zero.to_string(), th.text_dim),
-                        _ => (value.clone(), th.text),
-                    };
-                    clipped(s, shown, inner, TEXT, color, Font::Regular, align);
+                    match (editing, f.kind) {
+                        (Some(edit), _) => s.edit(edit.text.text(), inner, Some(area), TEXT, th.text, align, edit.text.caret(th.text, th.selection())),
+                        (None, Kind::Int { zero: Some(zero), .. }) if value == "0" => clipped(s, zero.to_string(), inner, TEXT, th.text_dim, Font::Regular, align),
+                        _ => clipped(s, value.clone(), inner, TEXT, th.text, Font::Regular, align),
+                    }
                     if let Kind::Int { unit, .. } = f.kind {
                         clipped(s, unit.to_string(), Rect::new(control.right() + 8.0, control.y, 44.0, control.h), TEXT_SMALL, th.text_dim, Font::Regular, Align::Left);
                     }
