@@ -28,13 +28,14 @@ jobs:
       matrix:
         include:
           - { name: windows-x86_64, os: windows-latest }
-          - { name: macos-arm64, os: macos-latest }
+          - { name: macos-universal, os: macos-latest, targets: x86_64-apple-darwin }
           - { name: linux-x86_64, os: ubuntu-latest }
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_VERSION }}
+          targets: ${{ matrix.targets }}
       - uses: Swatinem/rust-cache@v2
         with:
           key: release
@@ -73,6 +74,8 @@ jobs:
           tar -C dist -czf dist/ferrite-linux-x86_64.tar.gz ferrite
           rm -r dist/ferrite
 
+      # One app for Apple silicon and Intel (UNIVERSAL=1; the runner builds
+      # the Intel half with the target of its matrix row).
       # With the signing secrets set, the app is signed with the Developer ID,
       # notarized and stapled, so it opens without a warning. With none of
       # them it is signed ad hoc, and the job summary says so. With only
@@ -119,7 +122,7 @@ jobs:
             # private key with it, or its chain is missing on this machine.
             security find-identity -v -p codesigning "$keychain"
 
-            SIGN_IDENTITY="$SIGN_IDENTITY_NAME" apps/macos/bundle.sh target/release
+            UNIVERSAL=1 SIGN_IDENTITY="$SIGN_IDENTITY_NAME" apps/macos/bundle.sh target/release
 
             echo "$NOTARY_KEY_P8" | base64 --decode > "$RUNNER_TEMP/notary.p8"
             ditto -c -k --keepParent target/release/Ferrite.app "$RUNNER_TEMP/notarize.zip"
@@ -145,12 +148,12 @@ jobs:
             spctl --assess --type execute -vv target/release/Ferrite.app
             echo "Ferrite.app is signed with the Developer ID and notarized." >> "$GITHUB_STEP_SUMMARY"
           else
-            apps/macos/bundle.sh target/release
+            UNIVERSAL=1 apps/macos/bundle.sh target/release
             echo "Ferrite.app is **not notarized**: the signing secrets are not set. macOS refuses to open it until it is allowed under System Settings, Privacy & Security." >> "$GITHUB_STEP_SUMMARY"
           fi
           codesign --verify --deep --strict target/release/Ferrite.app
           # ditto keeps what makes the files in the app executable.
-          ditto -c -k --keepParent target/release/Ferrite.app dist/Ferrite-macos-arm64.zip
+          ditto -c -k --keepParent target/release/Ferrite.app dist/Ferrite-macos.zip
 
       - uses: actions/upload-artifact@v4
         with:

@@ -159,8 +159,9 @@ that would let them run programs or widen their own access.
 
 Wanted next: a Linux app. [docs/SHELLS.md](docs/SHELLS.md) is the guide.
 
-The macOS app is new. `apps/macos/bundle.sh` builds and signs it for the Mac
-it is built on; there is no notarized download yet.
+The macOS app is new. The download is one app for Apple silicon and Intel,
+signed and notarized; the Intel half has so far only been run under Rosetta.
+`apps/macos/bundle.sh` builds the app for the Mac it is run on.
 
 Not there yet: a desktop app for Linux, SOCKS5 for UDP (the DHT,
 UDP trackers and µTP do not go through a proxy; `proxy.only` switches them

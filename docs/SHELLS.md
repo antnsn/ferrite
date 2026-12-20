@@ -256,8 +256,9 @@ terms. Where it differs from Windows:
   binary too.
 - `apps/macos/bundle.sh` makes `Ferrite.app`, with the icon drawn from
   `ferrite.svg` and an `Info.plist` that declares `.torrent` and `magnet:`
-  handling. It signs ad hoc; giving the app to others takes a Developer ID
-  and notarization, as the script says.
+  handling. By itself it builds for the Mac it runs on and signs ad hoc.
+  The release has it build for Apple silicon and Intel in one (`UNIVERSAL=1`),
+  signs with a Developer ID and notarizes, as the script says.
 
 **Linux.** Decide between a toolkit window (GTK4, as Ghostty does) and raw
 Wayland/X11. Either way: a Vulkan surface with a GL fallback, portal-based
