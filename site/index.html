@@ -3,11 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Ferrite: a BitTorrent client written in Rust</title>
-<meta name="description" content="Ferrite is a BitTorrent client written entirely in Rust: its own engine, a GPU-drawn desktop app, a headless daemon with a web interface, and a control API that AI agents can use.">
+<title>Ferrite: a BitTorrent client for every platform, written in Rust</title>
+<meta name="description" content="Ferrite is a BitTorrent client written entirely in Rust, for Windows, macOS, Linux servers and containers: a native desktop app drawn on the GPU, a headless daemon with a web interface, a command line, and a control API that AI agents can use.">
 <meta name="color-scheme" content="dark light">
 <meta property="og:title" content="Ferrite">
-<meta property="og:description" content="A BitTorrent client written entirely in Rust.">
+<meta property="og:description" content="One BitTorrent client for Windows, macOS, servers and the terminal, written entirely in Rust.">
 <meta property="og:image" content="images/desktop-dark.png">
 <link rel="icon" href="logo.svg" type="image/svg+xml">
 <link rel="stylesheet" href="style.css">
@@ -20,8 +20,9 @@
     <span>Ferrite</span>
   </a>
   <nav aria-label="Sections">
+    <a href="#platforms">Platforms</a>
     <a href="#features">Features</a>
-    <a href="#run">Run it</a>
+    <a href="#run">Get it</a>
     <a href="#agents">Agents</a>
     <a href="#status">Status</a>
     <a href="https://github.com/antnsn/ferrite">GitHub</a>
@@ -31,12 +32,12 @@
 <main>
 
 <section class="hero">
-  <h1>A BitTorrent client written entirely in Rust</h1>
-  <p class="lead">Its own engine, a desktop app drawn on the GPU, a headless
-  daemon with a web interface, and a control API that scripts and AI agents
-  can use.</p>
+  <h1>One BitTorrent client for every platform</h1>
+  <p class="lead">A native desktop app for Windows and macOS, a daemon for
+  Linux servers and containers, and a command line. One engine under all of
+  them, written entirely in Rust.</p>
   <p class="actions">
-    <a class="button primary" href="#run">Run it with Docker</a>
+    <a class="button primary" href="#run">Get Ferrite</a>
     <a class="button" href="https://github.com/antnsn/ferrite">Source on GitHub</a>
   </p>
   <picture>
@@ -44,31 +45,88 @@
     <img class="shot" src="images/desktop-dark.png" width="1440" height="760"
          alt="The Ferrite desktop app: a sidebar of filters and a table of torrents with progress, state and rates">
   </picture>
-  <p class="caption">The desktop app, with sample data.</p>
+  <p class="caption">The desktop app, with sample data. It looks the same on Windows and macOS.</p>
 </section>
 
-<section aria-labelledby="programs">
-  <h2 id="programs">Three programs, one engine</h2>
-  <div class="three">
+<section id="platforms" aria-labelledby="platforms-title">
+  <h2 id="platforms-title">Where it runs</h2>
+  <p class="lead">The same engine, the same <code>config.toml</code> and the
+  same control API everywhere. What changes is the shell around them, and
+  that is the platform's own.</p>
+  <div class="platforms">
     <div>
-      <h3><code>ferrite</code></h3>
-      <p>The desktop app for Windows and macOS. The window, menus and tray
-      are the platform's own; the content is drawn with wgpu and looks the
-      same on both.</p>
+      <h3>Windows</h3>
+      <p>A native window with a tray icon, start with sign-in, minimize or close to
+      tray, torrent files dropped on the window, and the system's light or dark
+      setting. The content is drawn on the GPU.</p>
     </div>
     <div>
-      <h3><code>ferrite-daemon</code></h3>
-      <p>Headless, for servers and containers: the engine and a web
-      interface with password sign-in.</p>
+      <h3>macOS</h3>
+      <p><code>Ferrite.app</code> with the menu bar, a menu-bar icon, the
+      Mac's own shortcuts and text input, and drag from Finder. The same
+      drawn content as on Windows.</p>
     </div>
     <div>
-      <h3><code>ferrite-cli</code></h3>
-      <p>Download from a terminal, create torrents, control a running
-      Ferrite, or run as an MCP server.</p>
+      <h3>Linux, servers and containers</h3>
+      <p><code>ferrite-daemon</code> runs headless and serves a web
+      interface that does what the desktop app does. There is a container
+      image. A Linux desktop app is the next one wanted.</p>
+    </div>
+    <div>
+      <h3>The terminal</h3>
+      <p><code>ferrite-cli</code> downloads, creates torrents and controls
+      a running Ferrite on any of the above, by hand, from a script or as
+      an MCP server for an AI agent.</p>
     </div>
   </div>
-  <p class="note">All three share the same engine, the same
-  <code>config.toml</code> and the same control API.</p>
+</section>
+
+<section aria-labelledby="desktop-title">
+  <h2 id="desktop-title">A desktop app, not a web page in a window</h2>
+  <p class="lead">The window, menus, tray and dialogs are native. Everything
+  inside is drawn with wgpu by Ferrite's own renderer: no browser engine,
+  quick to start, and identical from one platform to the next.</p>
+  <div class="shots">
+    <figure>
+      <img class="shot" src="images/desktop-details.png" width="1440" height="760" loading="lazy"
+           alt="Torrent details in the desktop app: facts about the torrent, its limits and the list of its files">
+      <figcaption>Details, limits and file selection</figcaption>
+    </figure>
+    <figure>
+      <img class="shot" src="images/desktop-settings.png" width="1440" height="760" loading="lazy"
+           alt="The settings of the desktop app, with sections in a sidebar">
+      <figcaption>Settings</figcaption>
+    </figure>
+    <figure>
+      <img class="shot" src="images/desktop-add-dialog.png" width="1440" height="760" loading="lazy"
+           alt="The add dialog of the desktop app: where to save, category, tags and a checkbox for each file">
+      <figcaption>Choosing files when adding a torrent</figcaption>
+    </figure>
+    <figure>
+      <img class="shot" src="images/desktop-feeds.png" width="1440" height="760" loading="lazy"
+           alt="RSS feeds and download rules in the desktop app">
+      <figcaption>RSS feeds and download rules</figcaption>
+    </figure>
+  </div>
+</section>
+
+<section aria-labelledby="web-title">
+  <h2 id="web-title">On a server, the same client in a browser</h2>
+  <p class="lead">Where there is no screen, the daemon serves a web
+  interface with password sign-in. It has the same panels in the same
+  order as the desktop app, and it works on a phone.</p>
+  <div class="shots">
+    <figure>
+      <img class="shot" src="images/web-main.png" width="1440" height="860" loading="lazy"
+           alt="The web interface: toolbar, filter chips and the torrent table">
+      <figcaption>The torrent list</figcaption>
+    </figure>
+    <figure>
+      <img class="shot" src="images/web-details.png" width="1440" height="860" loading="lazy"
+           alt="Torrent details in the web interface, with the files of the torrent and a checkbox for each">
+      <figcaption>Details and file selection</figcaption>
+    </figure>
+  </div>
 </section>
 
 <section id="features" aria-labelledby="features-title">
@@ -114,43 +172,40 @@
   </div>
 </section>
 
-<section aria-labelledby="web-title">
-  <h2 id="web-title">The same client in a browser</h2>
-  <p class="lead">The daemon serves a web interface that does what the
-  desktop app does: details and file selection, categories and tags,
-  seeding rules, RSS, settings. It is a few files with no build step.</p>
-  <div class="shots">
-    <figure>
-      <img class="shot" src="images/web-main.png" width="1440" height="860" loading="lazy"
-           alt="The web interface: toolbar, filter chips and the torrent table">
-      <figcaption>The torrent list</figcaption>
-    </figure>
-    <figure>
-      <img class="shot" src="images/web-details.png" width="1440" height="860" loading="lazy"
-           alt="Torrent details in the web interface, with the files of the torrent and a checkbox for each">
-      <figcaption>Details and file selection</figcaption>
-    </figure>
-  </div>
-</section>
-
 <section id="run" aria-labelledby="run-title">
-  <h2 id="run-title">Run it</h2>
-  <p>The container image is built from every change to the main branch:</p>
+  <h2 id="run-title">Get it</h2>
+  <p>There are no packaged downloads yet. Until there are, Ferrite is built
+  from source, which takes Rust 1.87 or newer and nothing else, or run from
+  the container image.</p>
+
+  <h3>Windows</h3>
+<pre><code>git clone https://github.com/antnsn/ferrite
+cd ferrite
+cargo build --release -p ferrite-windows
+target\release\ferrite.exe</code></pre>
+
+  <h3>macOS</h3>
+<pre><code>git clone https://github.com/antnsn/ferrite
+cd ferrite
+apps/macos/bundle.sh       # builds target/release/Ferrite.app
+open target/release/Ferrite.app</code></pre>
+
+  <h3>Linux and servers</h3>
+<pre><code>git clone https://github.com/antnsn/ferrite
+cd ferrite
+cargo build --release -p ferrite-daemon -p ferrite-cli
+target/release/ferrite-daemon</code></pre>
+
+  <h3>Containers</h3>
+  <p>The image is built from every change to the main branch:</p>
 <pre><code>docker run -d --name ferrite \
   -p 13005:13005 -p 13003:13003 -p 13003:13003/udp \
   -v ferrite-config:/config -v /path/to/downloads:/downloads \
   -e FERRITE_WEB_PASSWORD=change-me \
   ghcr.io/antnsn/ferrite:latest</code></pre>
-  <p>Then open <code>http://localhost:13005</code>. The web interface speaks
-  plain HTTP; to reach it from outside your network, put a reverse proxy
-  with TLS in front of it.</p>
-
-  <h3>Or build it</h3>
-  <p>Rust 1.87 or newer, and nothing else: no system libraries.</p>
-<pre><code>git clone https://github.com/antnsn/ferrite
-cd ferrite
-cargo build --release      # the desktop app is for Windows and macOS
-apps/macos/bundle.sh       # macOS: Ferrite.app, in target/release</code></pre>
+  <p>The daemon's web interface is then at <code>http://localhost:13005</code>.
+  It speaks plain HTTP; to reach it from outside your network, put a
+  reverse proxy with TLS in front of it.</p>
 </section>
 
 <section id="agents" aria-labelledby="agents-title">
@@ -174,10 +229,10 @@ claude mcp add ferrite -- ferrite-cli mcp</code></pre>
   <p>Ferrite is young. It downloads and seeds real torrents today, but it
   does not yet have everything a mature client has.</p>
   <ul>
-    <li>There are no packaged downloads yet: use the container image or
-      build from source.</li>
-    <li>The macOS app is new. There is no desktop app for Linux; that is
-      the next one wanted.</li>
+    <li>There are no packaged downloads yet: build from source or use the
+      container image.</li>
+    <li>The macOS app is new. On Linux there is the daemon and the command
+      line; a Linux desktop app is the next one wanted.</li>
     <li>The DHT, UDP trackers and µTP do not go through a SOCKS5 proxy;
       with "only through the proxy" on they are switched off instead.</li>
     <li>Protocol encryption and µTP are tested against qBittorrent by

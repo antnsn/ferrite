@@ -131,13 +131,19 @@ figure { margin: 0; }
 figcaption { margin-top: 8px; }
 
 /* Columns */
-.three, .features {
+.platforms {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 32px;
+  margin-top: 32px;
+}
+.platforms p { color: var(--dim); margin: 0; }
+.features {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
   gap: 32px 40px;
   margin-top: 24px;
 }
-.three p { color: var(--dim); margin: 0; }
 .note { margin-top: 24px; }
 
 ul { margin: 0 0 16px; padding-left: 20px; max-width: 68ch; }
