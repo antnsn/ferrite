@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ferrite: a BitTorrent client written in Rust</title>
+<meta name="description" content="Ferrite is a BitTorrent client written entirely in Rust: its own engine, a GPU-drawn desktop app, a headless daemon with a web interface, and a control API that AI agents can use.">
+<meta name="color-scheme" content="dark light">
+<meta property="og:title" content="Ferrite">
+<meta property="og:description" content="A BitTorrent client written entirely in Rust.">
+<meta property="og:image" content="images/desktop-dark.png">
+<link rel="icon" href="logo.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="top">
+  <a class="brand" href="./">
+    <img src="logo.svg" alt="" width="28" height="28">
+    <span>Ferrite</span>
+  </a>
+  <nav aria-label="Sections">
+    <a href="#features">Features</a>
+    <a href="#run">Run it</a>
+    <a href="#agents">Agents</a>
+    <a href="#status">Status</a>
+    <a href="https://github.com/antnsn/ferrite">GitHub</a>
+  </nav>
+</header>
+
+<main>
+
+<section class="hero">
+  <h1>A BitTorrent client written entirely in Rust</h1>
+  <p class="lead">Its own engine, a desktop app drawn on the GPU, a headless
+  daemon with a web interface, and a control API that scripts and AI agents
+  can use.</p>
+  <p class="actions">
+    <a class="button primary" href="#run">Run it with Docker</a>
+    <a class="button" href="https://github.com/antnsn/ferrite">Source on GitHub</a>
+  </p>
+  <picture>
+    <source srcset="images/desktop-light.png" media="(prefers-color-scheme: light)">
+    <img class="shot" src="images/desktop-dark.png" width="1440" height="760"
+         alt="The Ferrite desktop app: a sidebar of filters and a table of torrents with progress, state and rates">
+  </picture>
+  <p class="caption">The desktop app, with sample data.</p>
+</section>
+
+<section aria-labelledby="programs">
+  <h2 id="programs">Three programs, one engine</h2>
+  <div class="three">
+    <div>
+      <h3><code>ferrite</code></h3>
+      <p>The desktop app for Windows and macOS. The window, menus and tray
+      are the platform's own; the content is drawn with wgpu and looks the
+      same on both.</p>
+    </div>
+    <div>
+      <h3><code>ferrite-daemon</code></h3>
+      <p>Headless, for servers and containers: the engine and a web
+      interface with password sign-in.</p>
+    </div>
+    <div>
+      <h3><code>ferrite-cli</code></h3>
+      <p>Download from a terminal, create torrents, control a running
+      Ferrite, or run as an MCP server.</p>
+    </div>
+  </div>
+  <p class="note">All three share the same engine, the same
+  <code>config.toml</code> and the same control API.</p>
+</section>
+
+<section id="features" aria-labelledby="features-title">
+  <h2 id="features-title">Features</h2>
+  <div class="features">
+    <div>
+      <h3>The protocol</h3>
+      <ul>
+        <li>Torrent files and magnet links</li>
+        <li>DHT over IPv4 and IPv6, peer exchange, HTTP and UDP trackers</li>
+        <li>Protocol encryption: allowed, required or off</li>
+        <li>µTP alongside TCP, yielding to your other traffic</li>
+        <li>Port forwarding with UPnP or NAT-PMP</li>
+        <li>SOCKS5 and HTTP proxies, with an option to let nothing bypass them</li>
+        <li>IP blocklists in eMule, PeerGuardian or plain format</li>
+      </ul>
+    </div>
+    <div>
+      <h3>Your downloads</h3>
+      <ul>
+        <li>Choose which files to download and where, when adding or later</li>
+        <li>Queueing, in an order you control</li>
+        <li>Speed limits, an alternative set on a schedule, limits per torrent</li>
+        <li>Categories with their own save path, and tags</li>
+        <li>Seeding rules: stop at a ratio or after a time, then pause or remove</li>
+        <li>A separate folder for incomplete downloads</li>
+        <li>Run a program when a download finishes</li>
+      </ul>
+    </div>
+    <div>
+      <h3>Automation</h3>
+      <ul>
+        <li>A download client for Sonarr, Radarr, Lidarr, Readarr and Prowlarr
+          (<a href="https://github.com/antnsn/ferrite/blob/main/docs/ARR.md">setup</a>)</li>
+        <li>Cross-seeding built in, verified before it starts
+          (<a href="https://github.com/antnsn/ferrite/blob/main/docs/CROSS-SEED.md">how</a>)</li>
+        <li>RSS feeds with download rules</li>
+        <li>Watch folder</li>
+        <li>One commented TOML file, reloaded while Ferrite runs</li>
+        <li>A control port and an MCP server</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section aria-labelledby="web-title">
+  <h2 id="web-title">The same client in a browser</h2>
+  <p class="lead">The daemon serves a web interface that does what the
+  desktop app does: details and file selection, categories and tags,
+  seeding rules, RSS, settings. It is a few files with no build step.</p>
+  <div class="shots">
+    <figure>
+      <img class="shot" src="images/web-main.png" width="1440" height="860" loading="lazy"
+           alt="The web interface: toolbar, filter chips and the torrent table">
+      <figcaption>The torrent list</figcaption>
+    </figure>
+    <figure>
+      <img class="shot" src="images/web-details.png" width="1440" height="860" loading="lazy"
+           alt="Torrent details in the web interface, with the files of the torrent and a checkbox for each">
+      <figcaption>Details and file selection</figcaption>
+    </figure>
+  </div>
+</section>
+
+<section id="run" aria-labelledby="run-title">
+  <h2 id="run-title">Run it</h2>
+  <p>The container image is built from every change to the main branch:</p>
+<pre><code>docker run -d --name ferrite \
+  -p 13005:13005 -p 13003:13003 -p 13003:13003/udp \
+  -v ferrite-config:/config -v /path/to/downloads:/downloads \
+  -e FERRITE_WEB_PASSWORD=change-me \
+  ghcr.io/antnsn/ferrite:latest</code></pre>
+  <p>Then open <code>http://localhost:13005</code>. The web interface speaks
+  plain HTTP; to reach it from outside your network, put a reverse proxy
+  with TLS in front of it.</p>
+
+  <h3>Or build it</h3>
+  <p>Rust 1.87 or newer, and nothing else: no system libraries.</p>
+<pre><code>git clone https://github.com/antnsn/ferrite
+cd ferrite
+cargo build --release      # the desktop app is for Windows and macOS
+apps/macos/bundle.sh       # macOS: Ferrite.app, in target/release</code></pre>
+</section>
+
+<section id="agents" aria-labelledby="agents-title">
+  <h2 id="agents-title">Scripts and AI agents</h2>
+  <p>A running Ferrite listens on a loopback control port, guarded by a
+  token in its state directory. The command line and the MCP server both
+  talk to it, and every method is in the
+  <a href="https://github.com/antnsn/ferrite/blob/main/docs/API.md">API reference</a>.</p>
+<pre><code>ferrite-cli ctl status
+ferrite-cli ctl torrents.add source="magnet:?xt=urn:btih:..."
+ferrite-cli ctl settings.set key=speed.download_limit value=2048
+
+claude mcp add ferrite -- ferrite-cli mcp</code></pre>
+  <p>Agents work behind guardrails: they cannot delete downloaded files
+  unless you allow it, and they cannot change the settings that would let
+  them run programs or widen their own access.</p>
+</section>
+
+<section id="status" aria-labelledby="status-title">
+  <h2 id="status-title">Status</h2>
+  <p>Ferrite is young. It downloads and seeds real torrents today, but it
+  does not yet have everything a mature client has.</p>
+  <ul>
+    <li>There are no packaged downloads yet: use the container image or
+      build from source.</li>
+    <li>The macOS app is new. There is no desktop app for Linux; that is
+      the next one wanted.</li>
+    <li>The DHT, UDP trackers and µTP do not go through a SOCKS5 proxy;
+      with "only through the proxy" on they are switched off instead.</li>
+    <li>Protocol encryption and µTP are tested against qBittorrent by
+      hand; the automated tests run Ferrite against itself.</li>
+  </ul>
+</section>
+
+</main>
+
+<footer>
+  <p>Ferrite is free software under the
+  <a href="https://github.com/antnsn/ferrite/blob/main/LICENSE-MIT">MIT</a> or
+  <a href="https://github.com/antnsn/ferrite/blob/main/LICENSE-APACHE">Apache 2.0</a>
+  license, at your option.</p>
+  <p>
+    <a href="https://github.com/antnsn/ferrite">Source</a>
+    <a href="https://github.com/antnsn/ferrite/blob/main/docs/ARCHITECTURE.md">Architecture</a>
+    <a href="https://github.com/antnsn/ferrite/blob/main/docs/DESIGN.md">Design</a>
+    <a href="https://github.com/antnsn/ferrite/blob/main/CONTRIBUTING.md">Contributing</a>
+  </p>
+</footer>
+
+</body>
+</html>
