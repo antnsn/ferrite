@@ -170,8 +170,7 @@ off instead), and µTP hole punching.
 The desktop app and the web interface do the same things: categories and
 tags, per-torrent limits and seeding rules, moving a torrent, file
 selection, rechecking, cross-seeding and RSS. The desktop app has no
-tooltips yet, and its text fields take typing, Backspace and paste but have
-no caret movement or selection.
+tooltips yet.
 
 Protocol encryption and µTP are tested against qBittorrent 5.3 (libtorrent)
 in both directions, by hand; the automated tests run Ferrite against itself.

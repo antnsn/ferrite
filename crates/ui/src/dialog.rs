@@ -7,13 +7,13 @@
 //! The save path, category and tags are text fields: click one to edit it.
 
 use crate::format_size;
+use crate::edit::TextEdit;
 use crate::scene::{Align, Font, Rect, Rgba, Scene, Text};
-use crate::view::{Key, Theme};
+use crate::view::{Key, Modifiers, Theme};
 
 const PANEL_W: f32 = 720.0;
 const PANEL_H: f32 = 640.0;
 /// Rough advance of one character at 13 px, for fitting text being edited.
-const CHAR_W: f32 = 7.2;
 const PAD: f32 = 24.0;
 const ROW_H: f32 = 30.0;
 const FIELD_H: f32 = 32.0;
@@ -87,8 +87,8 @@ pub struct AddDialog {
     /// First visible file row.
     scroll: usize,
     pressed: Hit,
-    /// The field being typed into.
-    edit: Option<Slot>,
+    /// The field being typed into, and its text while it is.
+    edit: Option<(Slot, TextEdit)>,
 }
 
 impl AddDialog {
@@ -112,6 +112,30 @@ impl AddDialog {
         self.edit = None;
     }
 
+    /// Edit `slot`, or nothing. What was being edited is written back first.
+    fn set_edit(&mut self, slot: Option<Slot>) {
+        self.sync();
+        self.edit = slot.map(|slot| (slot, TextEdit::new(self.slot_mut(slot).clone())));
+    }
+
+    /// Bring the public field in step with the text being edited. To be
+    /// called after anything that changed the text through [`Self::edit_mut`].
+    pub fn sync(&mut self) {
+        if let Some((slot, edit)) = &self.edit {
+            let (slot, text) = (*slot, edit.text().to_string());
+            *self.slot_mut(slot) = text;
+        }
+    }
+
+    /// The text being edited, for the keys and the pointer that edit it.
+    pub fn edit_mut(&mut self) -> Option<&mut TextEdit> {
+        self.edit.as_mut().map(|(_, e)| e)
+    }
+
+    pub fn edit(&self) -> Option<&TextEdit> {
+        self.edit.as_ref().map(|(_, e)| e)
+    }
+
     /// Whether typed characters belong to one of the fields right now.
     pub fn editing(&self) -> bool {
         self.edit.is_some()
@@ -127,11 +151,9 @@ impl AddDialog {
 
     /// Typed or pasted text for the field being edited.
     pub fn text_input(&mut self, text: &str) -> bool {
-        let Some(slot) = self.edit else { return false };
-        let field = self.slot_mut(slot);
-        let before = field.len();
-        field.extend(text.chars().filter(|c| !c.is_control()).take(1024));
-        field.len() != before
+        let changed = self.edit.as_mut().is_some_and(|(_, e)| e.insert(text, 1024));
+        self.sync();
+        changed
     }
 
     /// Per file: true if it is excluded from the download.
@@ -270,7 +292,17 @@ impl AddDialog {
     pub fn mouse_down(&mut self, w: f32, h: f32, x: f32, y: f32) -> DialogAction {
         self.pressed = self.hit(w, h, x, y);
         // Clicking a field edits it; clicking anywhere else ends the edit.
-        self.edit = if let Hit::Field(slot) = self.pressed { Some(slot) } else { None };
+        match self.pressed {
+            Hit::Field(slot) => {
+                if self.edit.as_ref().is_none_or(|(s, _)| *s != slot) {
+                    self.set_edit(Some(slot));
+                }
+                if let Some((_, e)) = &mut self.edit {
+                    e.press(x, false);
+                }
+            }
+            _ => self.set_edit(None),
+        }
         DialogAction::Redraw
     }
 
@@ -309,20 +341,29 @@ impl AddDialog {
     }
 
     pub fn key(&mut self, key: Key) -> DialogAction {
-        if let Some(slot) = self.edit {
+        if let Some((slot, edit)) = &mut self.edit {
             match key {
-                Key::Backspace => {
-                    self.slot_mut(slot).pop();
-                }
                 Key::Tab => {
-                    self.edit = Some(match slot {
+                    let next = match slot {
                         Slot::Save => Slot::Category,
                         Slot::Category => Slot::Tags,
                         Slot::Tags => Slot::Save,
-                    });
+                    };
+                    self.set_edit(Some(next));
+                    // Tabbing into a field selects what is in it.
+                    if let Some((_, e)) = &mut self.edit {
+                        e.select_all();
+                    }
                 }
-                Key::Enter | Key::Escape => self.edit = None,
-                _ => return DialogAction::None,
+                Key::Enter | Key::Escape => self.set_edit(None),
+                // The view sends editing keys to `edit_mut` itself, with
+                // their modifiers; this is for a caller that does not.
+                key => {
+                    if !edit.key(key, Modifiers::default()) {
+                        return DialogAction::None;
+                    }
+                    self.sync();
+                }
             }
             return DialogAction::Redraw;
         }
@@ -362,28 +403,21 @@ impl AddDialog {
                 [(Slot::Save, &self.save_dir, "Default save path"), (Slot::Category, &self.category, "None"), (Slot::Tags, &self.tags, "None")]
             {
                 let field = self.slot_rect(p, slot);
-                let editing = self.edit == Some(slot);
-                let border = if editing {
+                let editing = self.edit.as_ref().filter(|(s, _)| *s == slot).map(|(_, e)| e);
+                let border = if editing.is_some() {
                     th.accent
                 } else if hover == Hit::Field(slot) {
                     th.text_dim
                 } else {
                     th.hairline.alpha(th.hairline.3.saturating_mul(3))
                 };
-                s.stroke(field, th.track.alpha(th.track.3 / 2), 7.0, if editing { 1.5 } else { 1.0 }, border);
+                s.stroke(field, th.track.alpha(th.track.3 / 2), 7.0, if editing.is_some() { 1.5 } else { 1.0 }, border);
                 let inner = field.inset(10.0, 0.0);
-                let (shown, color) = if editing {
-                    // Keep the caret end visible when the text overflows.
-                    let fit = ((inner.w / CHAR_W) as usize).saturating_sub(2).max(4);
-                    let count = value.chars().count();
-                    let tail: String = value.chars().skip(count.saturating_sub(fit)).collect();
-                    (format!("{}{tail}|", if count > fit { "…" } else { "" }), th.text)
-                } else if value.is_empty() {
-                    (placeholder.to_string(), th.text_dim)
-                } else {
-                    (value.clone(), th.text)
-                };
-                s.text(shown, inner, TEXT, color, Font::Regular, Align::Left);
+                match editing {
+                    Some(edit) => s.edit(edit.text(), inner, None, TEXT, th.text, Align::Left, edit.caret(th.text, th.selection())),
+                    None if value.is_empty() => s.text(placeholder, inner, TEXT, th.text_dim, Font::Regular, Align::Left),
+                    None => s.text(value.clone(), inner, TEXT, th.text, Font::Regular, Align::Left),
+                }
             }
             let browse = self.browse(p);
             s.fill(browse, soft(hover == Hit::Browse), 7.0);
@@ -438,7 +472,7 @@ impl AddDialog {
                 }
                 let color = if f.wanted { th.text } else { th.text_dim };
                 let name = Rect::new(r.x + 40.0, r.y, r.w - 40.0 - 110.0, r.h);
-                s.texts.push(Text { text: f.path.clone(), rect: name, clip: Some(list), size: TEXT, color, font: Font::Regular, align: Align::Left });
+                s.texts.push(Text { text: f.path.clone(), rect: name, clip: Some(list), size: TEXT, color, font: Font::Regular, align: Align::Left, caret: None });
                 s.text(format_size(f.length), Rect::new(r.right() - 104.0, r.y, 90.0, r.h), TEXT_SMALL, th.text_dim, Font::Regular, Align::Right);
             }
             let max = self.max_scroll(p);

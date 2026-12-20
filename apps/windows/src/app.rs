@@ -529,9 +529,12 @@ fn refresh(hwnd: HWND) {
     }
 }
 
-fn paint(app: &mut App) {
+/// Draw the view. True if it has to be drawn once more: the pointer was put
+/// in a text field, and only the renderer can say which character is there.
+fn paint(app: &mut App) -> bool {
     let scene = app.view.scene();
     app.canvas.render(&scene, app.scale);
+    app.view.edited(app.canvas.edited())
 }
 
 /// What to add: the bytes of a `.torrent`, or a magnet link.
@@ -1054,8 +1057,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             WM_PAINT => {
                 let mut ps: PAINTSTRUCT = zeroed();
                 BeginPaint(hwnd, &mut ps);
-                with_app(paint);
+                let again = with_app(paint) == Some(true);
                 EndPaint(hwnd, &ps);
+                if again {
+                    invalidate(hwnd);
+                }
             }
             WM_SIZE => {
                 if wparam as u32 == SIZE_MINIMIZED {
@@ -1170,7 +1176,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             WM_KEYDOWN => {
                 let mods = modifiers();
                 let vk = wparam as u16;
+                let typing = with_app(|app| app.view.wants_text()).unwrap_or(false);
                 let key = match vk {
+                    // In a text field these move the caret and delete; in
+                    // the list Delete removes the selected torrents.
+                    VK_LEFT if typing => Some(Key::Left),
+                    VK_RIGHT if typing => Some(Key::Right),
+                    VK_DELETE if typing => Some(Key::Delete),
                     VK_UP => Some(Key::Up),
                     VK_DOWN => Some(Key::Down),
                     VK_PRIOR => Some(Key::PageUp),
@@ -1184,21 +1196,32 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     0x41 if mods.ctrl => Some(Key::SelectAll), // Ctrl+A
                     _ => None,
                 };
-                let (in_settings, typing) = with_app(|app| {
-                    (app.view.settings_open() || app.view.dialog_open() || app.view.panel_open(), app.view.wants_text())
-                })
-                .unwrap_or((false, false));
-                // Ctrl+A in a text field is not "select every torrent".
-                let key = key.filter(|k| !(typing && *k == Key::SelectAll));
+                let in_settings =
+                    with_app(|app| app.view.settings_open() || app.view.dialog_open() || app.view.panel_open()).unwrap_or(false);
+                // In a text field the view takes Ctrl+A for its text.
                 if let Some(key) = key {
                     perform(hwnd, with_app(|app| app.view.key(key, mods)));
                 } else if typing {
-                    // Ctrl+V pastes into the text field being edited.
-                    if vk == 0x56 && mods.ctrl {
-                        let text = clipboard_text(hwnd).unwrap_or_default();
-                        if with_app(|app| app.view.text_input(&text)) == Some(true) {
-                            invalidate(hwnd);
+                    // The clipboard, for the text field being edited.
+                    match vk {
+                        0x56 if mods.ctrl => {
+                            let text = clipboard_text(hwnd).unwrap_or_default();
+                            if with_app(|app| app.view.text_input(&text)) == Some(true) {
+                                invalidate(hwnd);
+                            }
                         }
+                        0x43 if mods.ctrl => {
+                            if let Some(text) = with_app(|app| app.view.selected_text()).flatten() {
+                                native::set_clipboard_text(hwnd, &text);
+                            }
+                        }
+                        0x58 if mods.ctrl => {
+                            if let Some(text) = with_app(|app| app.view.cut_text()).flatten() {
+                                native::set_clipboard_text(hwnd, &text);
+                                invalidate(hwnd);
+                            }
+                        }
+                        _ => {}
                     }
                 } else if !in_settings {
                     match vk {

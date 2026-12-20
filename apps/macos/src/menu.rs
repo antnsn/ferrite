@@ -106,6 +106,8 @@ pub fn install(app: &NSApplication, categories: &ProtocolObject<dyn NSMenuDelega
     item(&file, "Close Window", sel!(performClose:), "w");
 
     let edit = submenu(&bar, "Edit");
+    item(&edit, "Cut", sel!(cut:), "x");
+    item(&edit, "Copy", sel!(copy:), "c");
     item(&edit, "Paste", sel!(paste:), "v");
     item(&edit, "Select All", sel!(selectAll:), "a");
     separator(&edit);

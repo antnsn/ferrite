@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 
-use ferrite_ui::scene::{Align, Font, Rect, Rgba, Scene, Text};
+use ferrite_ui::scene::{Align, Caret, Edited, Font, Quad, Rect, Rgba, Scene, Text};
 use glyphon::{
     Attrs, Buffer, Cache, Color, Family, FontSystem, Metrics, Resolution,
     Shaping, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport, Weight, Wrap,
@@ -124,6 +124,13 @@ pub struct Canvas {
     /// frames do no text layout at all.
     shaped: HashMap<u64, CachedText>,
     frame: u64,
+
+    /// What the last frame found out about the text being edited.
+    edited: Option<Edited>,
+    /// How far the text being edited is scrolled to the left, in physical
+    /// pixels, and which field that is about.
+    edit_scroll: f32,
+    edit_field: u64,
 }
 
 #[cfg(target_os = "windows")]
@@ -321,6 +328,9 @@ impl Canvas {
             overlay_text,
             shaped: HashMap::new(),
             frame: 0,
+            edited: None,
+            edit_scroll: 0.0,
+            edit_field: 0,
         }
     }
 
@@ -364,7 +374,88 @@ impl Canvas {
         // Alignment is applied at draw time, so it is not part of the key.
         ((t.size * scale * 64.0) as u32).hash(&mut h);
         ((t.rect.w * scale) as u32).hash(&mut h);
+        // A text being edited is shaped whole, not cut to its width.
+        t.caret.is_some().hash(&mut h);
         h.finish()
+    }
+
+    /// What the last [`Canvas::render`] found out about the text being
+    /// edited, if the scene had one: hand it to `View::edited`.
+    pub fn edited(&self) -> Option<Edited> {
+        self.edited
+    }
+
+    /// Place a text being edited: scroll it so the caret is in view, add
+    /// the selection and the caret to `quads`, and find the character under
+    /// the pointer if the view asked. Returns the left edge to draw the
+    /// text at, in physical pixels.
+    fn place_edit(&mut self, t: &Text, caret: &Caret, key: u64, scale: f32, quads: &mut Vec<Quad>) -> f32 {
+        let CachedText { buffer, width, .. } = &self.shaped[&key];
+        let width = *width;
+        // (byte offset, x, width) of each glyph, left to right.
+        let glyphs: Vec<(usize, f32, f32)> =
+            buffer.layout_runs().next().map(|run| run.glyphs.iter().map(|g| (g.start, g.x, g.w)).collect()).unwrap_or_default();
+        let line_height = buffer.metrics().line_height;
+        let x_of = |at: usize| glyphs.iter().find(|g| g.0 >= at).map_or(width, |g| g.1);
+
+        // Room for the caret itself after the last character.
+        let pad = (2.0 * scale).ceil();
+        let room = (t.rect.w * scale - pad).max(0.0);
+        let field = {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (t.rect.x.to_bits(), t.rect.y.to_bits(), t.rect.w.to_bits()).hash(&mut h);
+            h.finish()
+        };
+        if field != self.edit_field {
+            (self.edit_field, self.edit_scroll) = (field, 0.0);
+        }
+        let caret_x = x_of(caret.at);
+        let (offset, scroll) = if width <= room {
+            let free = room - width;
+            let offset = match t.align {
+                Align::Left => 0.0,
+                Align::Center => free / 2.0,
+                Align::Right => free,
+            };
+            (offset, 0.0)
+        } else {
+            // Scroll no further than it takes to bring the caret in.
+            let mut scroll = self.edit_scroll.clamp(0.0, width - room);
+            if caret_x - scroll > room {
+                scroll = caret_x - room;
+            } else if caret_x < scroll {
+                scroll = caret_x;
+            }
+            (0.0, scroll)
+        };
+        self.edit_scroll = scroll;
+        let left = (t.rect.x * scale + offset - scroll).round();
+        let top = (t.rect.y * scale + (t.rect.h * scale - line_height) / 2.0).round();
+
+        let clip = t.clip.map_or(t.rect, |c| c.intersect(&t.rect));
+        let span = |from: f32, to: f32| Rect::new((left + from) / scale, top / scale, (to - from) / scale, line_height / scale).intersect(&clip);
+        let plain = |rect: Rect, color: Rgba, radius: f32| Quad { rect, color, radius, border: 0.0, border_color: Rgba::TRANSPARENT };
+        if caret.at != caret.anchor {
+            let selected = span(x_of(caret.at.min(caret.anchor)), x_of(caret.at.max(caret.anchor)));
+            if selected.w > 0.0 && selected.h > 0.0 {
+                quads.push(plain(selected, caret.selection, 2.0));
+            }
+        }
+        let bar = span(caret_x, caret_x + (1.5 * scale).round().max(1.0));
+        if bar.w > 0.0 && bar.h > 0.0 {
+            quads.push(plain(bar, caret.color, 0.0));
+        }
+
+        let at = |x: f32| {
+            let x = x * scale - left;
+            glyphs.iter().find(|g| x < g.1 + g.2 / 2.0).map_or(t.text.len(), |g| g.0)
+        };
+        self.edited = Some(Edited {
+            caret: Rect::new((left + caret_x) / scale, top / scale, 1.5, line_height / scale),
+            hit: caret.point.map(at),
+            anchor_hit: caret.anchor_point.map(at),
+        });
+        left
     }
 
     /// Shape one line with the given metrics; returns the buffer and its width.
@@ -396,7 +487,7 @@ impl Canvas {
         };
         let max = t.rect.w * scale;
         let (mut buffer, mut width) = Self::shape_line(&mut self.fonts, &t.text, &attrs, metrics);
-        if width > max && !icon {
+        if width > max && !icon && t.caret.is_none() {
             // Too long: binary-search the longest prefix that fits with an ellipsis.
             let ends: Vec<usize> = t.text.char_indices().map(|(i, _)| i).collect();
             let (mut lo, mut hi) = (0, ends.len());
@@ -427,9 +518,28 @@ impl Canvas {
         let no_quads = Vec::new();
         let no_texts = Vec::new();
         let (over_quads, over_texts) = scene.overlay.as_ref().map_or((&no_quads, &no_texts), |o| (&o.quads, &o.texts));
-        let base_quads = scene.quads.len() as u32;
+        // Text is shaped first: a text being edited adds quads of its own,
+        // the selection and the caret, to the layer it is in.
+        let keys: Vec<u64> = scene.texts.iter().map(|t| self.shape(t, scale)).collect();
+        let over_keys: Vec<u64> = over_texts.iter().map(|t| self.shape(t, scale)).collect();
+        self.edited = None;
+        let (mut base_edit, mut over_edit) = (Vec::new(), Vec::new());
+        // (key, left edge) of the texts being edited, which are scrolled.
+        let mut placed: Vec<(u64, f32)> = Vec::new();
+        for (texts, keys, quads) in [(&scene.texts, &keys, &mut base_edit), (over_texts, &over_keys, &mut over_edit)] {
+            for (t, key) in texts.iter().zip(keys) {
+                if let Some(caret) = &t.caret {
+                    placed.push((*key, self.place_edit(t, caret, *key, scale, quads)));
+                }
+            }
+        }
+        if placed.is_empty() {
+            self.edit_field = 0;
+        }
+
+        let base_quads = (scene.quads.len() + base_edit.len()) as u32;
         self.scratch.clear();
-        for q in scene.quads.iter().chain(over_quads) {
+        for q in scene.quads.iter().chain(&base_edit).chain(over_quads).chain(&over_edit) {
             let r = &q.rect;
             self.scratch.push(Instance {
                 rect: [r.x * scale, r.y * scale, r.w * scale, r.h * scale],
@@ -444,9 +554,7 @@ impl Canvas {
         }
         self.queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(&self.scratch));
 
-        // Text: shape what is new, then hand every line to the atlas renderer.
-        let keys: Vec<u64> = scene.texts.iter().map(|t| self.shape(t, scale)).collect();
-        let over_keys: Vec<u64> = over_texts.iter().map(|t| self.shape(t, scale)).collect();
+        // Hand every line to the atlas renderer.
         self.viewport.update(&self.queue, Resolution { width: self.width, height: self.height });
         let shaped = &self.shaped;
         let area = |(t, key): (&Text, &u64)| {
@@ -459,9 +567,13 @@ impl Canvas {
             };
             let line_height = buffer.metrics().line_height;
             let clip = t.clip.map_or(t.rect, |c| c.intersect(&t.rect));
+            let left = match t.caret {
+                Some(_) => placed.iter().find(|(k, _)| k == key).map_or(t.rect.x * scale, |(_, left)| *left),
+                None => (t.rect.x * scale + offset).round(),
+            };
             TextArea {
                 buffer,
-                left: (t.rect.x * scale + offset).round(),
+                left,
                 top: (t.rect.y * scale + (t.rect.h * scale - line_height) / 2.0).round(),
                 scale: 1.0,
                 bounds: bounds(&clip, scale),
