@@ -179,6 +179,45 @@ fn main() {
         println!("{}", path.display());
     }
 
+    // A text field in use: a selection made with the keys, then the caret
+    // put with the pointer, which takes a frame to find the character.
+    {
+        let shift = Modifiers { ctrl: false, shift: true };
+        let mut view = View::new(Theme::dark());
+        view.resize(w, h);
+        view.set_data(sample(), Some(312), 13003);
+        label(&mut view);
+        view.focus_search();
+        view.text_input("linux mint");
+        for _ in 0..4 {
+            view.key(Key::Left, shift);
+        }
+        let path = out.join("ferrite-edit-selection.png");
+        canvas.snapshot(&view.scene(), scale, &path).expect("snapshot failed");
+        println!("{}", path.display());
+        println!("selected: {:?}", view.selected_text());
+
+        // Put the pointer in the middle of "linux" and type there.
+        view.key(Key::End, Modifiers::default());
+        view.mouse_down(978.0, 26.0, MouseButton::Left, Modifiers::default(), false);
+        view.mouse_up(978.0, 26.0);
+        canvas.render(&view.scene(), scale);
+        println!("edited: {:?} -> moved {}", canvas.edited(), view.edited(canvas.edited()));
+        view.text_input("|");
+        let path = out.join("ferrite-edit-pointer.png");
+        canvas.snapshot(&view.scene(), scale, &path).expect("snapshot failed");
+        println!("{}  caret at {:?}", path.display(), view.caret());
+
+        // A text longer than its field scrolls to keep the caret in view.
+        view.key(Key::SelectAll, Modifiers::default());
+        view.text_input("a search that is a good deal longer than the field it is typed into, to the very end");
+        let path = out.join("ferrite-edit-long.png");
+        canvas.snapshot(&view.scene(), scale, &path).expect("snapshot failed");
+        view.key(Key::Home, Modifiers::default());
+        let path = out.join("ferrite-edit-long-home.png");
+        canvas.snapshot(&view.scene(), scale, &path).expect("snapshot failed");
+    }
+
     // The settings page: one shot per section, alternating themes.
     for section in 0..10 {
         let theme = if section == 5 { Theme::light() } else { Theme::dark() };

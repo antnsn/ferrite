@@ -48,6 +48,9 @@ In this order (see `run()` in `apps/windows/src/app.rs`):
 ```rust
 let scene = view.scene();
 canvas.render(&scene, scale);   // scale = physical pixels per logical pixel
+// The view does not measure text; the renderer tells it where the caret of
+// a text field ended up and which character the pointer was put on.
+if view.edited(canvas.edited()) { redraw(); }
 ```
 
 Only draw when something changed. The view tells you: input methods return
@@ -80,7 +83,34 @@ All coordinates are **logical pixels** (physical divided by the scale).
 | Button released | `view.mouse_up(x, y)` → `Action` |
 | Scroll | `view.wheel(lines)`, positive is down |
 | Navigation keys, Enter, Escape, Backspace, Tab, select-all | `view.key(Key::…, mods)` → `Action` |
+| Left, Right, Delete, while `view.wants_text()` | `view.key(Key::Left / Right / Delete, mods)` |
 | Typed text | `view.text_input(&str)`, only while `view.wants_text()` |
+
+### Text fields
+
+Every text field of the view is the same editor (`ferrite_ui::edit`), so a
+shell gets all of them at once:
+
+- **Keys.** While `view.wants_text()`, send Left, Right, Home, End,
+  Backspace, Delete and select-all with their modifiers: Shift selects,
+  `Modifiers::ctrl` moves and deletes by word. Forward by word stops
+  where the platform's own fields do: at the end of the word on a Mac, at
+  the start of the next one elsewhere. Up and Down still go to the
+  list. Where the platform's own keys differ (on a Mac, Option moves by
+  word and Command goes to the start or end of the line), translate them
+  to these.
+- **Clipboard.** Copy is `view.selected_text()`, Cut is `view.cut_text()`
+  (redraw after it), Paste is `view.text_input(text)`. Offer them only while
+  `view.wants_text()`.
+- **Pointer.** Nothing more than the pointer events above: a press puts
+  the caret, Shift extends, a double click selects all, dragging selects.
+  Keep delivering `mouse_move` while the button is held. The caret arrives
+  a frame after the press, through `view.edited` (see Rendering). A drag
+  that comes before that frame still selects from where the press was, so
+  the shell need not draw in between.
+- **Input methods.** `view.caret()` is where the caret was last drawn, in
+  logical pixels: put the candidate window there. A composition in
+  progress is not drawn yet.
 
 Typed text is what the platform's text input makes of the keys, not what a
 key event says: with a dead key one character takes two presses, and on
@@ -92,8 +122,8 @@ open-file (Ctrl/Cmd+O) → `Command::AddTorrent`, paste (Ctrl/Cmd+V, when
 `!view.wants_text()`) → `Command::AddMagnet`, find (Ctrl/Cmd+F) →
 `view.focus_search()`. Do not send them while a dialog, a panel or the
 settings page is open (`view.dialog_open()`, `view.panel_open()`,
-`view.settings_open()`), and do not send select-all while `view.wants_text()`.
-On macOS, map Cmd to `Modifiers::ctrl`.
+`view.settings_open()`). Select-all can always be sent: the view gives it to
+the text field when there is one. On macOS, map Cmd to `Modifiers::ctrl`.
 
 ### Actions
 

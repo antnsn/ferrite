@@ -8,8 +8,9 @@
 
 use std::collections::HashMap;
 
+use crate::edit::TextEdit;
 use crate::scene::{Align, Font, Rect, Rgba, Scene, Text};
-use crate::view::{Key, Theme};
+use crate::view::{Key, Modifiers, Theme};
 
 const PAD: f32 = 24.0;
 const HEADER_H: f32 = 66.0;
@@ -20,7 +21,6 @@ const GAP: f32 = 8.0;
 const TEXT: f32 = 13.0;
 const TEXT_SMALL: f32 = 12.0;
 /// Rough advance of one character, for fitting and wrapping text the scene cannot measure.
-const CHAR_W: f32 = 7.2;
 const CHAR_W_SMALL: f32 = 6.3;
 
 const CHECK: char = '\u{E73E}';
@@ -127,7 +127,7 @@ struct Target {
 
 struct Edit {
     id: String,
-    text: String,
+    text: TextEdit,
     original: String,
 }
 
@@ -336,7 +336,7 @@ impl Sheet {
     /// Finish the edit in progress and report its text if it changed.
     fn commit(&mut self) -> SheetEvent {
         let Some(edit) = self.edit.take() else { return SheetEvent::None };
-        let value = edit.text.trim().to_string();
+        let value = edit.text.text().trim().to_string();
         if value == edit.original.trim() {
             return SheetEvent::Redraw;
         }
@@ -347,18 +347,31 @@ impl Sheet {
     }
 
     fn start_edit(&mut self, t: Target) {
-        self.edit = Some(Edit { id: t.id, text: t.value.clone(), original: t.value });
+        self.edit = Some(Edit { id: t.id, text: TextEdit::new(t.value.clone()), original: t.value });
+    }
+
+    /// The text being edited, for the keys and the pointer that edit it.
+    pub fn edit_mut(&mut self) -> Option<&mut TextEdit> {
+        self.edit.as_mut().map(|e| &mut e.text)
+    }
+
+    pub fn edit(&self) -> Option<&TextEdit> {
+        self.edit.as_ref().map(|e| &e.text)
     }
 
     pub fn mouse_down(&mut self, w: f32, h: f32, x: f32, y: f32) -> SheetEvent {
         let hit = self.hit(w, h, x, y);
         self.pressed = hit.as_ref().map(|t| t.id.clone());
         if let Some(t) = hit.filter(|t| t.kind == Kind::Field) {
-            if self.edit.as_ref().is_some_and(|e| e.id == t.id) {
-                return SheetEvent::None;
+            if let Some(e) = self.edit.as_mut().filter(|e| e.id == t.id) {
+                e.text.press(x, false);
+                return SheetEvent::Redraw;
             }
             let done = self.commit();
             self.start_edit(t);
+            if let Some(e) = &mut self.edit {
+                e.text.press(x, false);
+            }
             return if done == SheetEvent::None { SheetEvent::Redraw } else { done };
         }
         match self.commit() {
@@ -400,13 +413,6 @@ impl Sheet {
                 });
                 primary.map_or(SheetEvent::None, SheetEvent::Click)
             }
-            Key::Backspace => match &mut self.edit {
-                Some(edit) => {
-                    edit.text.pop();
-                    SheetEvent::Redraw
-                }
-                None => SheetEvent::None,
-            },
             Key::Tab => {
                 let Some(current) = self.edit.as_ref().map(|e| e.id.clone()) else { return SheetEvent::None };
                 let fields = self.fields();
@@ -414,23 +420,27 @@ impl Sheet {
                 let done = self.commit();
                 if let Some(next) = next.filter(|n| n.id != current) {
                     self.start_edit(next);
+                    // Tabbing into a field selects what is in it.
+                    if let Some(e) = &mut self.edit {
+                        e.text.select_all();
+                    }
                 }
                 if done == SheetEvent::None { SheetEvent::Redraw } else { done }
             }
-            _ => SheetEvent::None,
+            // The view sends editing keys to `edit_mut` itself, with their
+            // modifiers; this is for a caller that does not.
+            key => match &mut self.edit {
+                Some(e) => {
+                    if e.text.key(key, Modifiers::default()) { SheetEvent::Redraw } else { SheetEvent::None }
+                }
+                None => SheetEvent::None,
+            },
         }
     }
 
     /// Typed or pasted text for the field being edited.
     pub fn text_input(&mut self, text: &str) -> bool {
-        let Some(edit) = &mut self.edit else { return false };
-        let before = edit.text.len();
-        for c in text.chars().filter(|c| !c.is_control()) {
-            if edit.text.chars().count() < 2048 {
-                edit.text.push(c);
-            }
-        }
-        edit.text.len() != before
+        self.edit.as_mut().is_some_and(|e| e.text.insert(text, 2048))
     }
 
     // ---- painting --------------------------------------------------------
@@ -456,13 +466,13 @@ impl Sheet {
             }
         };
         s.fill(r, fill, 8.0);
-        s.texts.push(Text { text: label.to_string(), rect: r.inset(8.0, 0.0), clip, size: TEXT, color: ink, font, align: Align::Center });
+        s.texts.push(Text { text: label.to_string(), rect: r.inset(8.0, 0.0), clip, size: TEXT, color: ink, font, align: Align::Center, caret: None });
     }
 
     fn paint_cell(&self, s: &mut Scene, th: &Theme, cell: &Cell, r: Rect, hover: Option<&str>, clip: Rect) {
         let text = |s: &mut Scene, text: String, rect: Rect, size: f32, color: Rgba, font: Font, align: Align| {
             if !text.is_empty() && rect.w > 0.0 {
-                s.texts.push(Text { text, rect, clip: Some(clip), size, color, font, align });
+                s.texts.push(Text { text, rect, clip: Some(clip), size, color, font, align, caret: None });
             }
         };
         match cell {
@@ -483,18 +493,11 @@ impl Sheet {
                 s.stroke(c, th.track.alpha(th.track.3 / 2), 7.0, if editing.is_some() { 1.5 } else { 1.0 }, border);
                 let inner = c.inset(10.0, 0.0);
                 let value = self.shown.get(id).unwrap_or(value);
-                let (shown, color) = match editing {
-                    Some(edit) => {
-                        // Keep the caret end visible when the text overflows.
-                        let fit = ((inner.w / CHAR_W) as usize).saturating_sub(2).max(4);
-                        let count = edit.text.chars().count();
-                        let tail: String = edit.text.chars().skip(count.saturating_sub(fit)).collect();
-                        (format!("{}{tail}|", if count > fit { "…" } else { "" }), th.text)
-                    }
-                    None if value.is_empty() => (placeholder.clone(), th.text_dim),
-                    None => (value.clone(), th.text),
-                };
-                text(s, shown, inner, TEXT, color, Font::Regular, Align::Left);
+                match editing {
+                    Some(edit) => s.edit(edit.text.text(), inner, Some(clip), TEXT, th.text, Align::Left, edit.text.caret(th.text, th.selection())),
+                    None if value.is_empty() => text(s, placeholder.clone(), inner, TEXT, th.text_dim, Font::Regular, Align::Left),
+                    None => text(s, value.clone(), inner, TEXT, th.text, Font::Regular, Align::Left),
+                }
             }
             Cell::Button { id, label, style, enabled } => {
                 Self::paint_button(s, th, Self::control(r), label, *style, *enabled, *enabled && hover == Some(id.as_str()), Some(clip));
@@ -538,12 +541,12 @@ impl Sheet {
             match item {
                 Item::Heading(title) => {
                     let r = Rect::new(l.body.x, y + 8.0, l.body.w, 22.0);
-                    s.texts.push(Text { text: title.to_uppercase(), rect: r, clip: Some(l.body), size: 11.0, color: th.text_dim, font: Font::Semibold, align: Align::Left });
+                    s.texts.push(Text { text: title.to_uppercase(), rect: r, clip: Some(l.body), size: 11.0, color: th.text_dim, font: Font::Semibold, align: Align::Left, caret: None });
                 }
                 Item::Fact(key, value) => {
                     let mut line = |text: &String, x: f32, w: f32, color: Rgba| {
                         let rect = Rect::new(x, y, w, 26.0);
-                        s.texts.push(Text { text: text.clone(), rect, clip: Some(l.body), size: TEXT, color, font: Font::Regular, align: Align::Left });
+                        s.texts.push(Text { text: text.clone(), rect, clip: Some(l.body), size: TEXT, color, font: Font::Regular, align: Align::Left, caret: None });
                     };
                     line(key, l.body.x, 130.0, th.text_dim);
                     line(value, l.body.x + 138.0, l.body.w - 138.0, th.text);
@@ -551,7 +554,7 @@ impl Sheet {
                 Item::Note(text, tone) => {
                     for (n, line) in note_lines(text, l.body.w).into_iter().enumerate() {
                         let r = Rect::new(l.body.x, y + 2.0 + n as f32 * 17.0, l.body.w, 17.0);
-                        s.texts.push(Text { text: line, rect: r, clip: Some(l.body), size: TEXT_SMALL, color: Self::tone(th, *tone), font: Font::Regular, align: Align::Left });
+                        s.texts.push(Text { text: line, rect: r, clip: Some(l.body), size: TEXT_SMALL, color: Self::tone(th, *tone), font: Font::Regular, align: Align::Left, caret: None });
                     }
                 }
                 Item::Row(cells) => {
