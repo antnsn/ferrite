@@ -19,6 +19,7 @@ use ferrite_render::Canvas;
 use ferrite_ui::APP_NAME;
 use ferrite_ui::dialog::{AddDialog, DialogFile, DialogKind};
 use ferrite_ui::panels::{Request, Tag};
+use ferrite_ui::scene::Rect;
 use ferrite_ui::view::{Action, Command, Labels, Theme, View};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
@@ -381,12 +382,22 @@ fn invalidate() {
     shell(|s| s.view.setNeedsDisplay(true));
 }
 
+/// Draw the view. Where the pointer was put in a text field, only the
+/// renderer can say which character is there. It says so while drawing; the
+/// caret then moves, and the frame is drawn once more to show it there.
+fn draw(app: &mut App) {
+    for _ in 0..2 {
+        let scene = app.view.scene();
+        app.canvas.render(&scene, app.scale);
+        if !app.view.edited(app.canvas.edited()) {
+            break;
+        }
+    }
+}
+
 pub fn paint() {
     if window_showing() {
-        with_app(|app| {
-            let scene = app.view.scene();
-            app.canvas.render(&scene, app.scale);
-        });
+        with_app(draw);
     }
 }
 
@@ -405,8 +416,7 @@ pub fn resized() {
         app.view.resize(size.width as f32, size.height as f32);
         // Render right away so the content tracks a live resize.
         if showing {
-            let scene = app.view.scene();
-            app.canvas.render(&scene, app.scale);
+            draw(app);
         }
     });
 }
@@ -559,6 +569,32 @@ pub fn input_state() -> (bool, bool) {
         (app.view.settings_open() || app.view.dialog_open() || app.view.panel_open(), app.view.wants_text())
     })
     .unwrap_or((false, false))
+}
+
+/// Whether text is selected in the field being edited.
+pub fn text_selected() -> bool {
+    with_app(|app| app.view.selected_text().is_some()) == Some(true)
+}
+
+/// Edit > Copy: the selected text of the field being edited.
+pub fn copy_text() {
+    if let Some(text) = with_app(|app| app.view.selected_text()).flatten() {
+        native::set_clipboard_text(&text);
+    }
+}
+
+/// Edit > Cut.
+pub fn cut_text() {
+    if let Some(text) = with_app(|app| app.view.cut_text()).flatten() {
+        native::set_clipboard_text(&text);
+        invalidate();
+    }
+}
+
+/// Where the caret of the field being edited was last drawn, in the logical
+/// pixels of the view.
+pub fn caret() -> Option<Rect> {
+    with_app(|app| app.view.caret()).flatten()
 }
 
 /// Edit > Find: put the caret in the search field.

@@ -37,6 +37,8 @@ mod key_code {
     pub const FORWARD_DELETE: u16 = 117;
     pub const END: u16 = 119;
     pub const PAGE_DOWN: u16 = 121;
+    pub const LEFT: u16 = 123;
+    pub const RIGHT: u16 = 124;
     pub const DOWN: u16 = 125;
     pub const UP: u16 = 126;
 }
@@ -212,7 +214,40 @@ define_class!(
             }
             let code = event.keyCode();
             let mut mods = modifiers(event);
+            let option = flags.contains(NSEventModifierFlags::Option);
+            let deletes = matches!(code, key_code::DELETE | key_code::FORWARD_DELETE);
+            if typing && command && deletes {
+                // Command with Delete takes the line up to the caret, with
+                // its forward twin the rest of it. With text selected, that.
+                let (to, delete) =
+                    if code == key_code::DELETE { (Key::Home, Key::Backspace) } else { (Key::End, Key::Delete) };
+                app::act(|view| {
+                    if view.selected_text().is_none() {
+                        view.key(to, Modifiers { ctrl: false, shift: true });
+                    }
+                    view.key(delete, Modifiers { ctrl: false, shift: false })
+                });
+                return;
+            }
             let key = match code {
+                // In a text field the arrows move the caret: by word with
+                // Option, which is the view's Control there, and to the
+                // start or the end of the line with Command.
+                key_code::LEFT | key_code::RIGHT if typing => {
+                    mods.ctrl = option && !command;
+                    Some(match (command, code == key_code::LEFT) {
+                        (true, true) => Key::Home,
+                        (true, false) => Key::End,
+                        (false, true) => Key::Left,
+                        (false, false) => Key::Right,
+                    })
+                }
+                // And the Delete key deletes backwards, its forward twin
+                // forwards; a word with Option.
+                key_code::DELETE | key_code::FORWARD_DELETE if typing => {
+                    mods.ctrl = option;
+                    Some(if code == key_code::DELETE { Key::Backspace } else { Key::Delete })
+                }
                 // A laptop has no Home and End keys: Command with an arrow
                 // stands in for them.
                 key_code::UP | key_code::DOWN if command => {
@@ -231,9 +266,8 @@ define_class!(
                 key_code::TAB => Some(Key::Tab),
                 _ => None,
             };
-            // The Delete key is Backspace in a text field; in the list it
-            // removes, as its forward twin does.
-            if matches!(code, key_code::DELETE | key_code::FORWARD_DELETE) && !covered && !typing {
+            // In the list both Delete keys remove.
+            if deletes && !covered && !typing {
                 app::command(Command::Remove);
             } else if let Some(key) = key {
                 app::act(|view| view.key(key, mods));
@@ -258,17 +292,44 @@ define_class!(
             }
         }
 
-        /// Edit > Select All: every torrent. In a text field it is not
-        /// that, and there is nothing there to select.
+        /// Edit > Cut and Edit > Copy: the text selected in a text field.
+        #[unsafe(method(cut:))]
+        fn cut(&self, _sender: Option<&AnyObject>) {
+            app::cut_text();
+        }
+
+        #[unsafe(method(copy:))]
+        fn copy(&self, _sender: Option<&AnyObject>) {
+            app::copy_text();
+        }
+
+        /// Edit > Select All: the text of the field being edited, or else
+        /// every torrent. The view knows which.
         #[unsafe(method(selectAll:))]
         fn select_all(&self, _sender: Option<&AnyObject>) {
-            if !app::input_state().1 {
-                app::act(|view| view.key(Key::SelectAll, Modifiers { ctrl: true, shift: false }));
-            }
+            app::act(|view| view.key(Key::SelectAll, Modifiers { ctrl: true, shift: false }));
         }
     }
 
     unsafe impl NSObjectProtocol for ContentView {}
+
+    unsafe impl NSMenuItemValidation for ContentView {
+        /// The Edit menu. Cut and Copy want selected text; Paste wants a
+        /// text field, or the list to add a magnet link to.
+        #[unsafe(method(validateMenuItem:))]
+        fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
+            let action = item.action();
+            let is = |selector| action == Some(selector);
+            if is(sel!(cut:)) || is(sel!(copy:)) {
+                app::text_selected()
+            } else if is(sel!(paste:)) {
+                let (covered, typing) = app::input_state();
+                typing || !covered
+            } else {
+                true
+            }
+        }
+    }
 
     // What the text input system tells the view about a key: see `keyDown:`.
     // The view draws its own text fields and shows no composition, so there
@@ -335,12 +396,15 @@ define_class!(
         }
 
         /// Where the accent popup and an input method's candidates go, on
-        /// the screen. The view does not say where its caret is, so they
-        /// get the bottom left corner of the window.
+        /// the screen: at the caret, where it was last drawn. Before one
+        /// has been drawn they get the bottom left corner of the window.
         #[unsafe(method(firstRectForCharacterRange:actualRange:))]
         fn first_rect_for_character_range(&self, _range: NSRange, _actual: *mut NSRange) -> NSRect {
-            let corner = NSRect::new(NSPoint::new(0.0, self.bounds().size.height), NSSize::new(0.0, 0.0));
-            let in_window = self.convertRect_toView(corner, None);
+            let rect = match app::caret() {
+                Some(c) => NSRect::new(NSPoint::new(c.x as f64, c.y as f64), NSSize::new(c.w as f64, c.h as f64)),
+                None => NSRect::new(NSPoint::new(0.0, self.bounds().size.height), NSSize::new(0.0, 0.0)),
+            };
+            let in_window = self.convertRect_toView(rect, None);
             self.window().map_or(in_window, |window| window.convertRectToScreen(in_window))
         }
 
@@ -404,6 +468,12 @@ impl ContentView {
         let mods = modifiers(event);
         let double = button == MouseButton::Left && event.clickCount() % 2 == 0;
         app::act(|view| view.mouse_down(x, y, button, mods, double));
+        // In a text field the press is drawn at once: drawing is what finds
+        // the character under the pointer, and a drag that follows before
+        // the next frame would otherwise select from where the caret was.
+        if app::input_state().1 {
+            app::paint();
+        }
     }
 }
 
