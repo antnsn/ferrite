@@ -82,10 +82,12 @@ pub struct Caret {
     pub anchor: usize,
     pub color: Rgba,
     pub selection: Rgba,
-    /// A point the pointer was put at: its x in logical pixels, and whether
-    /// it extends the selection. The renderer answers with the character
-    /// there, see [`Edited`].
-    pub point: Option<(f32, bool)>,
+    /// A point the pointer was put at or dragged to: its x in logical
+    /// pixels. The renderer answers with the character there, see [`Edited`].
+    pub point: Option<f32>,
+    /// Where the pointer went down, while that is not answered yet: the
+    /// selection begins there.
+    pub anchor_point: Option<f32>,
 }
 
 /// What the renderer found out about the text being edited while drawing
@@ -97,6 +99,8 @@ pub struct Edited {
     pub caret: Rect,
     /// The byte offset of the character boundary nearest [`Caret::point`].
     pub hit: Option<usize>,
+    /// The same for [`Caret::anchor_point`].
+    pub anchor_hit: Option<usize>,
 }
 
 /// One line of text, vertically centered in `rect`, ellipsized to its

@@ -446,11 +446,15 @@ impl Canvas {
             quads.push(plain(bar, caret.color, 0.0));
         }
 
-        let hit = caret.point.map(|(x, _)| {
+        let at = |x: f32| {
             let x = x * scale - left;
             glyphs.iter().find(|g| x < g.1 + g.2 / 2.0).map_or(t.text.len(), |g| g.0)
+        };
+        self.edited = Some(Edited {
+            caret: Rect::new((left + caret_x) / scale, top / scale, 1.5, line_height / scale),
+            hit: caret.point.map(at),
+            anchor_hit: caret.anchor_point.map(at),
         });
-        self.edited = Some(Edited { caret: Rect::new((left + caret_x) / scale, top / scale, 1.5, line_height / scale), hit });
         left
     }
 

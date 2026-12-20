@@ -93,7 +93,9 @@ shell gets all of them at once:
 
 - **Keys.** While `view.wants_text()`, send Left, Right, Home, End,
   Backspace, Delete and select-all with their modifiers: Shift selects,
-  `Modifiers::ctrl` moves and deletes by word. Up and Down still go to the
+  `Modifiers::ctrl` moves and deletes by word. Forward by word stops
+  where the platform's own fields do: at the end of the word on a Mac, at
+  the start of the next one elsewhere. Up and Down still go to the
   list. Where the platform's own keys differ (on a Mac, Option moves by
   word and Command goes to the start or end of the line), translate them
   to these.
@@ -103,7 +105,9 @@ shell gets all of them at once:
 - **Pointer.** Nothing more than the pointer events above: a press puts
   the caret, Shift extends, a double click selects all, dragging selects.
   Keep delivering `mouse_move` while the button is held. The caret arrives
-  a frame after the press, through `view.edited` (see Rendering).
+  a frame after the press, through `view.edited` (see Rendering). A drag
+  that comes before that frame still selects from where the press was, so
+  the shell need not draw in between.
 - **Input methods.** `view.caret()` is where the caret was last drawn, in
   logical pixels: put the candidate window there. A composition in
   progress is not drawn yet.

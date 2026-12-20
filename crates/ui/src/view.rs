@@ -663,8 +663,8 @@ impl View {
     /// pointer was put somewhere in the text and the caret has moved there.
     pub fn edited(&mut self, edited: Option<Edited>) -> bool {
         self.caret = edited.map(|e| e.caret);
-        let Some(at) = edited.and_then(|e| e.hit) else { return false };
-        self.active_edit().is_some_and(|e| e.hit(at))
+        let Some((at, from)) = edited.and_then(|e| Some((e.hit?, e.anchor_hit))) else { return false };
+        self.active_edit().is_some_and(|e| e.hit(at, from))
     }
 
     /// Where the caret of the field being edited is, in logical pixels,
