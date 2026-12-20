@@ -1,0 +1,182 @@
+name: Release
+
+# A tag v<version> builds the downloads and publishes them as a GitHub
+# release. The file names carry no version, so that
+# releases/latest/download/<name> always points at the newest one.
+#
+# Run by hand (workflow_dispatch) it builds, signs and notarizes the same
+# way and keeps the files as artifacts, but publishes nothing: a way to
+# try the signing secrets before a release depends on them.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_VERSION: "1.87"
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { name: windows-x86_64, os: windows-latest }
+          - { name: macos-arm64, os: macos-latest }
+          - { name: linux-x86_64, os: ubuntu-latest }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+
+      # The tag has to be the version the programs say they are.
+      - name: Check the version
+        if: github.event_name == 'push'
+        shell: bash
+        run: |
+          version="$(cargo pkgid -p ferrite-cli | sed 's/.*[#@]//')"
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME but Cargo.toml says $version"
+            exit 1
+          fi
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Windows
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          cargo build --release --locked --workspace
+          mkdir -p dist/Ferrite
+          cp target/release/ferrite.exe target/release/ferrite-daemon.exe target/release/ferrite-cli.exe dist/Ferrite/
+          cp README.md LICENSE-MIT LICENSE-APACHE dist/Ferrite/
+          cd dist && 7z a -tzip Ferrite-windows-x86_64.zip Ferrite && rm -r Ferrite
+
+      - name: Linux
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release --locked -p ferrite-daemon -p ferrite-cli
+          mkdir -p dist/ferrite
+          cp target/release/ferrite-daemon target/release/ferrite-cli dist/ferrite/
+          cp README.md LICENSE-MIT LICENSE-APACHE dist/ferrite/
+          tar -C dist -czf dist/ferrite-linux-x86_64.tar.gz ferrite
+          rm -r dist/ferrite
+
+      # With the signing secrets set, the app is signed with the Developer ID,
+      # notarized and stapled, so it opens without a warning. With none of
+      # them it is signed ad hoc, and the job summary says so. With only
+      # some of them the job fails: a release meant to be signed must not go
+      # out unsigned by accident.
+      - name: macOS
+        if: runner.os == 'macOS'
+        env:
+          CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          SIGN_IDENTITY_NAME: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          NOTARY_KEY_P8: ${{ secrets.MACOS_NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
+        run: |
+          set -eu
+          mkdir -p dist
+          set_count=0
+          for value in "$CERTIFICATE_P12" "$CERTIFICATE_PASSWORD" "$SIGN_IDENTITY_NAME" "$NOTARY_KEY_P8" "$NOTARY_KEY_ID" "$NOTARY_ISSUER_ID"; do
+            if [ -n "$value" ]; then set_count=$((set_count + 1)); fi
+          done
+          if [ "$set_count" -ne 0 ] && [ "$set_count" -ne 6 ]; then
+            echo "::error::$set_count of the 6 macOS signing secrets are set; set all of them or none"
+            exit 1
+          fi
+
+          if [ "$set_count" -eq 6 ]; then
+            keychain="$RUNNER_TEMP/signing.keychain-db"
+            cleanup() {
+              rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/notary.p8"
+              security delete-keychain "$keychain" 2>/dev/null || true
+            }
+            trap cleanup EXIT
+
+            keychain_password="$(openssl rand -hex 24)"
+            echo "$CERTIFICATE_P12" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+            security create-keychain -p "$keychain_password" "$keychain"
+            security set-keychain-settings -lut 3600 "$keychain"
+            security unlock-keychain -p "$keychain_password" "$keychain"
+            security import "$RUNNER_TEMP/certificate.p12" -P "$CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+            security set-key-partition-list -S apple-tool:,apple: -k "$keychain_password" "$keychain" > /dev/null
+            security list-keychains -d user -s "$keychain" login.keychain-db
+            # "0 valid identities found" here means the certificate has no
+            # private key with it, or its chain is missing on this machine.
+            security find-identity -v -p codesigning "$keychain"
+
+            SIGN_IDENTITY="$SIGN_IDENTITY_NAME" apps/macos/bundle.sh target/release
+
+            echo "$NOTARY_KEY_P8" | base64 --decode > "$RUNNER_TEMP/notary.p8"
+            ditto -c -k --keepParent target/release/Ferrite.app "$RUNNER_TEMP/notarize.zip"
+            # submit does not fail when the answer is "Invalid": read the
+            # answer, and fetch the notary's log, which holds the reason.
+            xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" \
+              --key "$RUNNER_TEMP/notary.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" \
+              --wait --timeout 30m --output-format json > "$RUNNER_TEMP/notary.json" || true
+            cat "$RUNNER_TEMP/notary.json"
+            id="$(plutil -extract id raw "$RUNNER_TEMP/notary.json" || true)"
+            status="$(plutil -extract status raw "$RUNNER_TEMP/notary.json" || true)"
+            if [ "$status" != "Accepted" ]; then
+              if [ -n "$id" ]; then
+                xcrun notarytool log "$id" \
+                  --key "$RUNNER_TEMP/notary.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" || true
+              fi
+              echo "::error::Notarization: ${status:-no answer}"
+              exit 1
+            fi
+            xcrun stapler staple target/release/Ferrite.app
+            # What a user's Mac will ask.
+            xcrun stapler validate target/release/Ferrite.app
+            spctl --assess --type execute -vv target/release/Ferrite.app
+            echo "Ferrite.app is signed with the Developer ID and notarized." >> "$GITHUB_STEP_SUMMARY"
+          else
+            apps/macos/bundle.sh target/release
+            echo "Ferrite.app is **not notarized**: the signing secrets are not set. macOS refuses to open it until it is allowed under System Settings, Privacy & Security." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          codesign --verify --deep --strict target/release/Ferrite.app
+          # ditto keeps what makes the files in the app executable.
+          ditto -c -k --keepParent target/release/Ferrite.app dist/Ferrite-macos-arm64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Ferrite ${GITHUB_REF_NAME#v}" \
+            --generate-notes
