@@ -468,12 +468,6 @@ impl ContentView {
         let mods = modifiers(event);
         let double = button == MouseButton::Left && event.clickCount() % 2 == 0;
         app::act(|view| view.mouse_down(x, y, button, mods, double));
-        // In a text field the press is drawn at once: drawing is what finds
-        // the character under the pointer, and a drag that follows before
-        // the next frame would otherwise select from where the caret was.
-        if app::input_state().1 {
-            app::paint();
-        }
     }
 }
 
