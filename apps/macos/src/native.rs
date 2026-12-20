@@ -18,7 +18,9 @@ use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString, NSURL, NSUserD
 use objc2_uniform_type_identifiers::UTType;
 
 /// The bundle identifier (`Info.plist`), and the label of the login item.
-pub const BUNDLE_ID: &str = "io.github.antnsn.ferrite";
+/// The system files what it keeps for the application under it, the place of
+/// the window among that, so it stays as it is once a release is out.
+pub const BUNDLE_ID: &str = "dev.antnsn.ferrite";
 
 /// Everything in the shell runs on the main thread: AppKit calls us there.
 pub fn mtm() -> MainThreadMarker {

@@ -8,7 +8,7 @@
 	<string>Ferrite</string>
 	<!-- Also `BUNDLE_ID` in src/native.rs. -->
 	<key>CFBundleIdentifier</key>
-	<string>io.github.antnsn.ferrite</string>
+	<string>dev.antnsn.ferrite</string>
 	<key>CFBundleExecutable</key>
 	<string>Ferrite</string>
 	<key>CFBundleIconFile</key>
