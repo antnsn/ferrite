@@ -10,8 +10,9 @@
 use crate::scene::{Caret, Rgba};
 use crate::view::{Key, Modifiers};
 
-/// A Mac moves forward by word to the end of the word, the others to the
-/// start of the next one.
+/// Words the way the platform's own fields count them: a Mac moves forward
+/// to the end of the word, the others to the start of the next one, and a
+/// Mac keeps `26.04` and `don't` together.
 const MAC_WORDS: bool = cfg!(target_os = "macos");
 
 #[derive(Clone, Debug, Default)]
@@ -99,12 +100,24 @@ impl TextEdit {
         self.text[at..].chars().next().map_or(at, |c| at + c.len_utf8())
     }
 
+    /// Whether the character at `i` belongs to a word. On a Mac (`mac`) a
+    /// full stop, an apostrophe or an underscore with a letter or a digit on
+    /// both sides does too, as in its own fields: `26.04`, `don't`.
+    fn in_word(&self, i: usize, c: char, mac: bool) -> bool {
+        if c.is_alphanumeric() {
+            return true;
+        }
+        mac && matches!(c, '.' | '\'' | '’' | '_')
+            && self.text[..i].chars().next_back().is_some_and(char::is_alphanumeric)
+            && self.text[i + c.len_utf8()..].chars().next().is_some_and(char::is_alphanumeric)
+    }
+
     /// The start of the word before `at`: back over spaces, then over the word.
-    fn word_before(&self, at: usize) -> usize {
+    fn word_before(&self, at: usize, mac: bool) -> usize {
         let mut seen_word = false;
         let mut to = at;
         for (i, c) in self.text[..at].char_indices().rev() {
-            if c.is_alphanumeric() {
+            if self.in_word(i, c, mac) {
                 seen_word = true;
             } else if seen_word {
                 break;
@@ -116,12 +129,12 @@ impl TextEdit {
 
     /// Where a word forward from `at` ends. On Windows and Linux that is
     /// the start of the next word (over the word, then over what follows
-    /// it); on a Mac (`to_end`) the end of the word (over what comes before
+    /// it); on a Mac (`mac`) the end of the word (over what comes before
     /// it, then over the word).
-    fn word_after(&self, at: usize, to_end: bool) -> usize {
+    fn word_after(&self, at: usize, mac: bool) -> usize {
         let mut seen = false;
         for (i, c) in self.text[at..].char_indices() {
-            if c.is_alphanumeric() == to_end {
+            if self.in_word(at + i, c, mac) == mac {
                 seen = true;
             } else if seen {
                 return at + i;
@@ -156,7 +169,7 @@ impl TextEdit {
             // Without Shift, an arrow first collapses the selection to that side.
             Key::Left if selected && !mods.shift => self.go(a, false),
             Key::Right if selected && !mods.shift => self.go(b, false),
-            Key::Left => self.go(if mods.ctrl { self.word_before(self.caret) } else { self.before(self.caret) }, mods.shift),
+            Key::Left => self.go(if mods.ctrl { self.word_before(self.caret, MAC_WORDS) } else { self.before(self.caret) }, mods.shift),
             Key::Right => self.go(if mods.ctrl { self.word_after(self.caret, MAC_WORDS) } else { self.after(self.caret) }, mods.shift),
             Key::Home => self.go(0, mods.shift),
             Key::End => self.go(self.text.len(), mods.shift),
@@ -165,7 +178,7 @@ impl TextEdit {
                 self.remove_selection();
             }
             Key::Backspace => {
-                self.anchor = if mods.ctrl { self.word_before(self.caret) } else { self.before(self.caret) };
+                self.anchor = if mods.ctrl { self.word_before(self.caret, MAC_WORDS) } else { self.before(self.caret) };
                 self.remove_selection();
             }
             Key::Delete => {
@@ -321,6 +334,35 @@ mod tests {
         assert_eq!(e.word_after(5, true), 9);
         assert_eq!(e.word_after(9, true), 16);
         assert_eq!(e.word_after(16, true), 16);
+        assert_eq!(e.word_before(16, false), 11);
+        assert_eq!(e.word_before(11, true), 6);
+    }
+
+    #[test]
+    fn a_mac_keeps_version_numbers_and_apostrophes_in_one_word() {
+        let stops = |text: &str, mac: bool| {
+            let e = TextEdit::new(text);
+            let (mut at, mut forward) = (0, Vec::new());
+            while at < text.len() {
+                at = e.word_after(at, mac);
+                forward.push(at);
+            }
+            let mut back = Vec::new();
+            while at > 0 {
+                at = e.word_before(at, mac);
+                back.push(at);
+            }
+            (forward, back)
+        };
+        // What an AppKit text view does with the same texts.
+        assert_eq!(stops("ubuntu-26.04.1 arm64", true), (vec![6, 14, 20], vec![15, 7, 0]));
+        assert_eq!(stops("foo.bar baz", true).0, [7, 11]);
+        assert_eq!(stops("don't stop", true).0, [5, 10]);
+        assert_eq!(stops("snake_case x", true).0, [10, 12]);
+        // Only between letters or digits: not at the edges of a word.
+        assert_eq!(stops("end. 'quoted' _x", true).0, [3, 12, 16]);
+        // Elsewhere every one of them ends a word.
+        assert_eq!(stops("foo.bar baz", false), (vec![4, 8, 11], vec![8, 4, 0]));
     }
 
     #[test]
