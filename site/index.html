@@ -37,7 +37,7 @@
   Linux servers and containers, and a command line. One engine under all of
   them, written entirely in Rust.</p>
   <p class="actions">
-    <a class="button primary" href="#run">Get Ferrite</a>
+    <a class="button primary" href="#run">Download</a>
     <a class="button" href="https://github.com/antnsn/ferrite">Source on GitHub</a>
   </p>
   <picture>
@@ -174,30 +174,30 @@
 
 <section id="run" aria-labelledby="run-title">
   <h2 id="run-title">Get it</h2>
-  <p>There are no packaged downloads yet. Until there are, Ferrite is built
-  from source, which takes Rust 1.87 or newer and nothing else, or run from
-  the container image.</p>
-
-  <h3>Windows</h3>
-<pre><code>git clone https://github.com/antnsn/ferrite
-cd ferrite
-cargo build --release -p ferrite-windows
-target\release\ferrite.exe</code></pre>
-
-  <h3>macOS</h3>
-<pre><code>git clone https://github.com/antnsn/ferrite
-cd ferrite
-apps/macos/bundle.sh       # builds target/release/Ferrite.app
-open target/release/Ferrite.app</code></pre>
-
-  <h3>Linux and servers</h3>
-<pre><code>git clone https://github.com/antnsn/ferrite
-cd ferrite
-cargo build --release -p ferrite-daemon -p ferrite-cli
-target/release/ferrite-daemon</code></pre>
+  <div class="downloads">
+    <div>
+      <h3>Windows</h3>
+      <p>The desktop app, with the daemon and the command line beside it.
+      Windows 10 or newer, 64-bit.</p>
+      <p><a class="button" href="https://github.com/antnsn/ferrite/releases/latest/download/Ferrite-windows-x86_64.zip">Download for Windows</a></p>
+    </div>
+    <div>
+      <h3>macOS</h3>
+      <p><code>Ferrite.app</code>, for Macs with Apple silicon. Unzip it
+      and move it to Applications.</p>
+      <p><a class="button" href="https://github.com/antnsn/ferrite/releases/latest/download/Ferrite-macos-arm64.zip">Download for macOS</a></p>
+    </div>
+    <div>
+      <h3>Linux</h3>
+      <p><code>ferrite-daemon</code> and <code>ferrite-cli</code> for
+      x86-64. Start the daemon and open the web interface.</p>
+      <p><a class="button" href="https://github.com/antnsn/ferrite/releases/latest/download/ferrite-linux-x86_64.tar.gz">Download for Linux</a></p>
+    </div>
+  </div>
+  <p class="note">Every version, with checksums, is on the
+  <a href="https://github.com/antnsn/ferrite/releases">releases page</a>.</p>
 
   <h3>Containers</h3>
-  <p>The image is built from every change to the main branch:</p>
 <pre><code>docker run -d --name ferrite \
   -p 13005:13005 -p 13003:13003 -p 13003:13003/udp \
   -v ferrite-config:/config -v /path/to/downloads:/downloads \
@@ -229,8 +229,6 @@ claude mcp add ferrite -- ferrite-cli mcp</code></pre>
   <p>Ferrite is young. It downloads and seeds real torrents today, but it
   does not yet have everything a mature client has.</p>
   <ul>
-    <li>There are no packaged downloads yet: build from source or use the
-      container image.</li>
     <li>The macOS app is new. On Linux there is the daemon and the command
       line; a Linux desktop app is the next one wanted.</li>
     <li>The DHT, UDP trackers and µTP do not go through a SOCKS5 proxy;

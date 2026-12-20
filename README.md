@@ -9,6 +9,13 @@ AI agents can use.
 Ferrite is young. It downloads and seeds real torrents today, but it does not
 yet have everything a mature client has; see [Status](#status).
 
+## Download
+
+Windows, macOS and Linux downloads are on the
+[releases page](https://github.com/antnsn/ferrite/releases/latest), and
+there is a container image, see [Docker](#docker). More at
+<https://ferrite.antnsn.dev>.
+
 ## What is in the box
 
 | Program | What it is |
