@@ -76,6 +76,37 @@ The web interface also answers the part of qBittorrent's Web API that
 Sonarr, Radarr and the other *arr apps use, under `/api/v2/`. See
 [ARR.md](ARR.md).
 
+### Announce (cross-seed, autobrr)
+
+`POST /api/announce` on the web interface is cross-seed's announce API, so
+autobrr's cross-seed webhook works against Ferrite as it is. It is off until
+`cross_seed.api_key` is set in `config.toml` (or under Settings,
+Cross-seeding); the caller sends that key as the `X-Api-Key` header or as
+`?apikey=`.
+
+```json
+{ "name": "Show.S01E02.1080p.WEB.h264-GRP", "link": "https://tracker/download/123.torrent", "guid": "…", "tracker": "…" }
+```
+
+The body is JSON or a form. Ferrite looks for a torrent of its own with the
+same release name (case, separators and a video extension aside). Only when
+a complete one is found does it fetch `link`, and the announced torrent is
+then cross-seeded the usual way: it is checked against the data first, starts
+only if all of it verifies, and is removed again otherwise. Nothing is ever
+downloaded.
+
+| Status | Meaning |
+| --- | --- |
+| 200 | a torrent here is that release; the announced one was added (or was here already) |
+| 202 | the release is here but not complete yet: ask again later |
+| 204 | nothing here is that release |
+| 400, 401, 403 | no `name` or `link`; wrong key; no key set in Ferrite |
+| 500 | the `.torrent` could not be fetched or read |
+
+In autobrr: a filter with a Webhook action to
+`http://ferrite:13005/api/announce`, header `X-Api-Key=<key>`, expected
+status 200, and retry on 202.
+
 ## Guardrails
 
 - The control port and MCP run as `Access::Agent`: `torrents.remove` with

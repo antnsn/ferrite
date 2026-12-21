@@ -270,6 +270,42 @@ async fn respond(web: &Arc<Web>, req: &Request) -> Response {
                 },
             )
         }
+        // cross-seed's announce API, as autobrr calls it: a release came out
+        // somewhere, cross-seed it if it is already here. There is no
+        // session to sign in to; the caller shows the key from the settings.
+        ("POST", "/api/announce") => {
+            let key = web.ctrl.config().cross_seed.api_key.trim().to_string();
+            if key.is_empty() {
+                return Response::error("403 Forbidden", "set cross_seed.api_key in Ferrite's settings to use the announce API");
+            }
+            let mut query = std::collections::HashMap::new();
+            crate::qbit::parse_urlencoded(&req.query, &mut query);
+            let given = req.header("x-api-key").map(str::to_string).or_else(|| query.remove("apikey")).unwrap_or_default();
+            if !same(&key, given.trim()) {
+                // At most one wrong guess a second, in total.
+                let _turn = web.login.lock().await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                return Response::error("401 Unauthorized", "wrong API key");
+            }
+            // JSON, or a form as cross-seed also takes.
+            let mut form = std::collections::HashMap::new();
+            match serde_json::from_slice::<Value>(&req.body) {
+                Ok(Value::Object(body)) => form.extend(body.into_iter().filter_map(|(k, v)| Some((k, v.as_str()?.to_string())))),
+                _ => crate::qbit::parse_urlencoded(&String::from_utf8_lossy(&req.body), &mut form),
+            }
+            let field = |name: &str| form.get(name).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+            let (Some(name), Some(link)) = (field("name"), field("link").or_else(|| field("guid"))) else {
+                return Response::error("400 Bad Request", "an announce needs 'name' and 'link'");
+            };
+            let ctrl = web.ctrl.clone();
+            match tokio::task::spawn_blocking(move || ctrl.cross_seed_announce(&name, &link)).await {
+                Ok(Ok(crate::cross_seed::Announced::Added(torrent))) => Response::json("200 OK", json!({ "ok": true, "added": torrent })),
+                Ok(Ok(crate::cross_seed::Announced::Incomplete)) => Response::json("202 Accepted", json!({ "ok": true, "incomplete": true })),
+                Ok(Ok(crate::cross_seed::Announced::NoMatch)) => Response { status: "204 No Content", content_type: "application/json", body: Vec::new(), cookie: None, cache: false },
+                Ok(Err(error)) => Response::error("500 Internal Server Error", &error),
+                Err(_) => Response::error("500 Internal Server Error", "internal error"),
+            }
+        }
         // qBittorrent's API, for Sonarr, Radarr and friends: see `qbit.rs`.
         ("GET" | "POST", "/api/v2/auth/login") => {
             let form = crate::qbit::Form::parse(req);

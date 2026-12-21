@@ -499,7 +499,73 @@ impl Fetcher {
     }
 }
 
+/// What an announced release led to.
+#[derive(Debug, PartialEq)]
+pub enum Announced {
+    /// Cross-seeded: the new torrent, as `torrents.cross_seed` returns it.
+    Added(Value),
+    /// The release is here but still downloading: worth asking again later.
+    Incomplete,
+    /// Nothing here is that release.
+    NoMatch,
+}
+
+/// A release name with the differences trackers introduce taken out:
+/// case, the separator between words, and a video file's extension.
+pub fn release_key(name: &str) -> String {
+    let lower = name.trim().to_lowercase();
+    let stem = [".mkv", ".mp4", ".avi", ".m4v", ".ts"].iter().find_map(|ext| lower.strip_suffix(ext)).unwrap_or(&lower);
+    let mut key = String::with_capacity(stem.len());
+    for c in stem.chars() {
+        if c.is_alphanumeric() {
+            key.push(c);
+        } else if !key.ends_with('.') && !key.is_empty() {
+            key.push('.');
+        }
+    }
+    key.trim_end_matches('.').to_string()
+}
+
 impl Controller {
+    /// A release was announced somewhere (cross-seed's announce API, as
+    /// autobrr calls it): if a torrent here is that release, fetch the
+    /// announced `.torrent` and cross-seed it. The link is only fetched when
+    /// a complete torrent has the same name, and the new torrent only starts
+    /// once every byte of it verifies against the data. Blocks; do not call
+    /// it from async code.
+    pub fn cross_seed_announce(&self, name: &str, link: &str) -> Result<Announced, String> {
+        let wanted = release_key(name);
+        if wanted.is_empty() {
+            return Err("the announce has no release name".into());
+        }
+        let named: Vec<_> = self.session.torrents().into_iter().filter(|t| release_key(&t.name) == wanted).collect();
+        if named.is_empty() {
+            return Ok(Announced::NoMatch);
+        }
+        let complete: Vec<_> = named
+            .iter()
+            .filter(|t| t.total_size > 0 && t.completed == t.total_size && !matches!(t.state, TorrentState::Checking | TorrentState::Moving | TorrentState::Metadata))
+            .collect();
+        if complete.is_empty() {
+            return Ok(Announced::Incomplete);
+        }
+        if !link.starts_with("http://") && !link.starts_with("https://") {
+            return Err("the announce has no link to a .torrent file".into());
+        }
+        let bytes = Fetcher::new()?.get(link).map_err(|e| format!("could not fetch the announced .torrent: {e}"))?;
+        let candidate = Metainfo::from_bytes(&bytes).map_err(|e| format!("the announced link is not a .torrent file: {e}"))?;
+        if let Ok(have) = self.session.status(&candidate.info_hash) {
+            return Ok(Announced::Added(json!({ "hash": hex(&have.info_hash), "name": have.name, "already": true })));
+        }
+        // Another torrent of the same release is about the same size.
+        for t in complete.iter().filter(|t| t.total_size.abs_diff(candidate.total_length) <= t.total_size / 50) {
+            if let Ok(added) = self.cross_seed(&t.info_hash, &bytes) {
+                return Ok(Announced::Added(added));
+            }
+        }
+        Ok(Announced::NoMatch)
+    }
+
     /// Ask every configured indexer for other torrents of the same release
     /// as `source` and cross-seed the ones whose files match. Blocks while
     /// it searches; do not call it from async code.

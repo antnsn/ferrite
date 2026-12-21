@@ -51,11 +51,13 @@ pub struct CrossSeed {
     pub indexers: String,
     /// Search the indexers whenever a download completes.
     pub on_complete: bool,
+    /// The key for `POST /api/announce`; empty keeps that door shut.
+    pub api_key: String,
 }
 
 impl Default for CrossSeed {
     fn default() -> Self {
-        CrossSeed { link_dir: Paths::detect().default_download_dir.join("cross-seed"), indexers: String::new(), on_complete: false }
+        CrossSeed { link_dir: Paths::detect().default_download_dir.join("cross-seed"), indexers: String::new(), on_complete: false, api_key: String::new() }
     }
 }
 
@@ -440,6 +442,7 @@ pub const FIELDS: &[Field] = &[
     Field { key: "cross_seed.link_dir", label: "Folder for links", help: "When a cross-seeded torrent names its files differently, hard links to the existing files are made here. Must be on the same volume as the data.", kind: Kind::Path, restart: false, user_only: false },
     Field { key: "cross_seed.indexers", label: "Indexers", help: "Torznab URLs to search for the same release on other trackers, separated by commas. In Prowlarr: the indexer's Torznab feed with its API key, e.g. http://prowlarr:9696/1/api?apikey=...", kind: Kind::Text, restart: false, user_only: true },
     Field { key: "cross_seed.on_complete", label: "Search when a download completes", help: "Look for the same release on the indexers and seed it there too. Every match is verified against your data before it starts.", kind: Kind::Bool, restart: false, user_only: false },
+    Field { key: "cross_seed.api_key", label: "Announce API key", help: "Lets autobrr and other tools that speak cross-seed's announce API offer new releases: POST /api/announce on the web interface, with this key as X-Api-Key. Empty turns it off.", kind: Kind::Text, restart: false, user_only: true },
     Field { key: "rss.enabled", label: "Read RSS feeds", help: "Fetch the feeds you have added, on the interval below.", kind: Kind::Bool, restart: false, user_only: false },
     Field { key: "rss.refresh_minutes", label: "Refresh interval", help: "How often the feeds are read.", kind: Kind::Int { min: 5, max: 1440, unit: "min", zero: None }, restart: false, user_only: false },
     Field { key: "rss.auto_download", label: "Download what the rules match", help: "Add new feed items that match a download rule. Off: feeds are only listed.", kind: Kind::Bool, restart: false, user_only: false },

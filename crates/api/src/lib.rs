@@ -1150,6 +1150,7 @@ pub fn call_as(ctrl: &Controller, method: &str, params: &Value, access: Access) 
                         "cross_seed.indexers" => cfg.get(f.key).map(|v| {
                             cross_seed::indexers(&v).iter().map(|u| cross_seed::redact(u)).collect::<Vec<_>>().join(", ")
                         }),
+                        "cross_seed.api_key" => cfg.get(f.key).map(|v| if v.is_empty() { v } else { "…".to_string() }),
                         key => cfg.get(key),
                     };
                     let mut v = json!({
@@ -1639,6 +1640,88 @@ mod tests {
     }
 
     /// Tick the controller, as a frontend does, until `done`.
+    /// cross-seed's announce API, as autobrr calls it: a release that is
+    /// already here is cross-seeded, anything else is left alone and its
+    /// .torrent is not even fetched.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_announced_release_is_cross_seeded() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = std::sync::Arc::new(controller(dir.path()));
+        c.set("cross_seed.link_dir", &dir.path().join("links").to_string_lossy()).unwrap();
+        let write = |root: &Path, names: [&str; 2]| {
+            std::fs::create_dir_all(root).unwrap();
+            std::fs::write(root.join(names[0]), vec![1u8; 90_000]).unwrap();
+            std::fs::write(root.join(names[1]), vec![2u8; 50_001]).unwrap();
+        };
+        let root = dir.path().join("Show.S01.1080p.WEB-GROUP");
+        write(&root, ["e1.mkv", "e2.mkv"]);
+        let file = dir.path().join("original.torrent");
+        std::fs::write(&file, ferrite_engine::create_torrent(&root, 32768, &[]).unwrap()).unwrap();
+        call(&c, "torrents.add", &json!({ "source": file.to_string_lossy() })).unwrap();
+        tick_until(&c, "the original is seeding", || c.session.torrents()[0].state == TorrentState::Seeding).await;
+
+        // The same release from another tracker: same data, other names.
+        let scratch = tempfile::tempdir().unwrap();
+        let other_root = scratch.path().join("Show S01 1080p WEB GROUP");
+        write(&other_root, ["show.s01e01.mkv", "show.s01e02.mkv"]);
+        let other = fake_indexer(ferrite_engine::create_torrent(&other_root, 32768, &[]).unwrap(), 0).await;
+        // And one with the right name whose data is something else.
+        let wrong_root = scratch.path().join("wrong").join("Show.S01.1080p.WEB-GROUP");
+        std::fs::create_dir_all(&wrong_root).unwrap();
+        std::fs::write(wrong_root.join("e1.mkv"), vec![9u8; 90_000]).unwrap();
+        std::fs::write(wrong_root.join("e2.mkv"), vec![9u8; 50_001]).unwrap();
+        let wrong = fake_indexer(ferrite_engine::create_torrent(&wrong_root, 32768, &[]).unwrap(), 0).await;
+
+        let (addr, _) = web::start(c.clone(), &tokio::runtime::Handle::current(), "127.0.0.1".parse().unwrap(), 0).unwrap();
+        let http = reqwest::Client::new();
+        let announce = |key: &'static str, body: Value| {
+            let request = http.post(format!("http://{addr}/api/announce")).header("X-Api-Key", key).json(&body);
+            async move {
+                let reply = request.send().await.unwrap();
+                (reply.status().as_u16(), reply.text().await.unwrap())
+            }
+        };
+        let release = |name: &str, from: std::net::SocketAddr| json!({ "name": name, "guid": format!("http://{from}/dl/1.torrent"), "link": format!("http://{from}/dl/1.torrent"), "tracker": "T" });
+
+        // Shut until a key is set, and then only for that key.
+        assert_eq!(announce("secret", release("Show.S01.1080p.WEB-GROUP", other)).await.0, 403);
+        c.set("cross_seed.api_key", "secret").unwrap();
+        assert_eq!(announce("guess", release("Show.S01.1080p.WEB-GROUP", other)).await.0, 401);
+        assert_eq!(announce("secret", json!({ "tracker": "T" })).await.0, 400);
+
+        // Not here: nothing happens, and the link (which leads nowhere) is not followed.
+        let nowhere: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
+        assert_eq!(announce("secret", release("Other.Show.S02.1080p.WEB-GROUP", nowhere)).await, (204, String::new()));
+
+        // Here under the same name, but the announced torrent is other data:
+        // it is added, checked, found wanting and taken out again.
+        let (status, body) = announce("secret", release("Show.S01.1080p.WEB-GROUP", wrong)).await;
+        assert_eq!(status, 200, "{body}");
+        tick_until(&c, "the wrong data is thrown out", || c.session.torrents().len() == 1).await;
+
+        // The real thing, named the way another tracker names it.
+        let (status, body) = announce("secret", release("show s01 1080p web group", other)).await;
+        assert_eq!(status, 200, "{body}");
+        let added: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(added["added"]["mode"], "linked", "{body}");
+        tick_until(&c, "the cross-seed is seeding", || {
+            c.session.torrents().iter().any(|t| t.name == "Show S01 1080p WEB GROUP" && t.state == TorrentState::Seeding)
+        })
+        .await;
+        // Announced again: still fine, nothing new.
+        let (status, body) = announce("secret", release("Show.S01.1080p.WEB-GROUP", other)).await;
+        assert!(status == 200 && body.contains("\"already\":true"), "{status} {body}");
+        assert_eq!(c.session.torrents().len(), 2);
+
+        // The key goes by query string too, and never shows in the settings list.
+        let by_query = http.post(format!("http://{addr}/api/announce?apikey=secret")).form(&[("name", "Nothing.Like.It"), ("link", "http://127.0.0.1:9/x")]).send().await.unwrap();
+        assert_eq!(by_query.status().as_u16(), 204);
+        assert!(!call(&c, "settings.list", &json!({})).unwrap().to_string().contains("secret"));
+
+        assert_eq!(cross_seed::release_key("Show.S01E02.1080p.WEB.h264-GRP.mkv"), "show.s01e02.1080p.web.h264.grp");
+        assert_eq!(cross_seed::release_key(" Show S01E02 1080p WEB h264-GRP "), "show.s01e02.1080p.web.h264.grp");
+    }
+
     async fn tick_until(c: &Controller, what: &str, mut done: impl FnMut() -> bool) {
         for _ in 0..400 {
             c.tick();
