@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use dispatch2::DispatchQueue;
+use ferrite_api::update::{self, Updater};
 use ferrite_api::{Controller, server};
 use ferrite_config::{Config, Paths};
 use ferrite_engine::{AddOptions, InfoHash, Magnet, Metainfo, QueueMove, Session};
@@ -37,7 +38,7 @@ use tokio::runtime::Runtime;
 
 use crate::native::{self, Alert, alert, ns};
 use crate::window::{ContentView, Delegate, MainWindow};
-use crate::{icon, menu};
+use crate::{icon, install, menu};
 
 /// How often the engine is asked for fresh numbers.
 const REFRESH_SECONDS: f64 = 0.5;
@@ -75,6 +76,7 @@ struct App {
     view: View,
     canvas: Canvas,
     scale: f32,
+    updater: Arc<Updater>,
 }
 
 /// The AppKit side. It is kept apart from [`App`] because AppKit calls
@@ -110,6 +112,8 @@ thread_local! {
     /// Kept here so that `shutdown` can wind it down: `NSApplication::run`
     /// never returns to `run`.
     static RUNTIME: RefCell<Option<Runtime>> = const { RefCell::new(None) };
+    /// Set when the app quits in order to start the updated one.
+    static RESTART: Cell<bool> = const { Cell::new(false) };
 }
 
 fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
@@ -199,6 +203,10 @@ pub fn run() {
     let interface = config.interface.clone();
     let ctrl = Arc::new(Controller::new(session, config, paths.config_file.clone()));
     ctrl.start_background();
+    let updater = {
+        let ctrl = ctrl.clone();
+        Updater::start(rt.handle(), move || ctrl.config().interface.updates, install::update_target(&paths.state_dir))
+    };
     let control_error = agents
         .enabled
         .then(|| server::start(ctrl.clone(), rt.handle(), &paths.state_dir, agents.port).err())
@@ -266,6 +274,7 @@ pub fn run() {
             view: ui,
             canvas,
             scale,
+            updater,
         });
     });
 
@@ -364,6 +373,9 @@ pub fn shutdown() {
     // Give trackers a moment to hear "stopped" and resume data to flush.
     if let Some(rt) = RUNTIME.take() {
         rt.shutdown_timeout(Duration::from_secs(2));
+    }
+    if RESTART.get() {
+        install::relaunch();
     }
 }
 
@@ -468,6 +480,10 @@ fn sync_config() {
     let Some(config) = config else { return };
     apply_theme();
     native::set_start_on_login(config.interface.start_on_login);
+    let default_app = with_app(|app| install::set_default_app(&app.state_dir, config.interface.default_app));
+    if default_app == Some(false) {
+        with_app(|app| app.view.toast("macOS did not make Ferrite the app that opens torrents", false));
+    }
     update_status_item();
     invalidate();
 }
@@ -684,10 +700,40 @@ fn refresh() {
             .collect();
         let categories = app.ctrl.categories().into_keys().collect();
         let relabelled = app.view.set_labels(labels, categories, app.ctrl.tags());
-        app.view.set_data(torrents, app.ctrl.session.dht_nodes(), app.ctrl.session.listen_port()) || relabelled
+        if let Some(error) = app.updater.take_error() {
+            app.view.toast(error, false);
+        }
+        let notice = match app.updater.state() {
+            update::State::Idle => None,
+            update::State::Available { version } if app.updater.can_install() => Some((format!("Update to {version}"), true)),
+            update::State::Available { version } => Some((format!("Ferrite {version} is out"), true)),
+            update::State::Working { version } => Some((format!("Updating to {version}…"), false)),
+            update::State::Ready { .. } => Some(("Restart to finish updating".to_string(), true)),
+        };
+        let noticed = app.view.set_update(notice);
+        app.view.set_data(torrents, app.ctrl.session.dht_nodes(), app.ctrl.session.listen_port()) || relabelled || noticed
     });
     if changed == Some(true) {
         invalidate();
+    }
+}
+
+/// The update notice was clicked: what that means depends on how far the
+/// update has come.
+fn update_clicked() {
+    let Some(updater) = with_app(|app| app.updater.clone()) else { return };
+    match updater.state() {
+        update::State::Available { .. } if updater.can_install() => {
+            updater.install();
+            refresh();
+        }
+        // This copy does not replace itself: show where the new one is.
+        update::State::Available { .. } => native::open_url(&format!("{}/latest", update::RELEASES)),
+        update::State::Ready { .. } => {
+            RESTART.set(true);
+            quit();
+        }
+        _ => {}
     }
 }
 
@@ -1092,8 +1138,7 @@ fn perform(action: Option<Action>) {
                 native::open_in_editor(&path);
             }
         }
-        // The update notice is not shown on macOS yet.
-        Some(Action::Update) => {}
+        Some(Action::Update) => update_clicked(),
         Some(Action::DialogBrowse) => {
             if let Some(dir) = native::pick_folder("Save to") {
                 with_app(|app| {

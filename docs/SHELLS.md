@@ -215,7 +215,12 @@ changes:
   system as the one that opens `.torrent` files and `magnet:` links; while
   off, take the registration away, leaving another client's alone. If the
   system only lets the user change the default (Windows, once another client
-  was chosen), register and show them the system's page for it.
+  was chosen), register and show them the system's page for it. macOS has no
+  registration to take away: an app that names the types in `Info.plist` is
+  always a candidate. There, switching the setting on takes the two defaults
+  and notes who had them (`default-app.json` in the state directory), and
+  switching it off hands them back. In between nothing is touched, so a
+  default the user has since changed in the Finder stays as they chose.
 
 ### Updates
 
@@ -251,6 +256,18 @@ On Windows `apply` runs the downloaded setup program with `--update`, which
 moves the running programs aside (`*.exe.old`) and writes the new ones; the
 app deletes the leftovers at its next start. Only a copy in the folder the
 setup program installs to updates itself.
+
+On macOS `apply` unpacks `Ferrite-macos.zip` in the update directory and
+checks the app in it the way `codesign --verify --deep --strict` does,
+against the designated requirement of the app that is running: the same
+identifier, signed by the same Developer ID. Only then does it exchange the
+new app with the running one, in one rename, and delete the old one; the
+programs already loaded run on until the restart, which starts the app again
+with `open` once the process has ended. A copy updates itself only if it is
+an app bundle signed by someone, in a folder the user may change, and not
+run from App Translocation (opened straight from the download folder). What
+`bundle.sh` makes by itself is signed ad hoc, by nobody, so it is only told
+about the version.
 
 ### Shutdown
 

@@ -188,6 +188,13 @@ pub fn open_folder(dir: &Path) {
     NSWorkspace::sharedWorkspace().openURL(&url);
 }
 
+/// Open a web page in the browser.
+pub fn open_url(url: &str) {
+    if let Some(url) = NSURL::URLWithString(&ns(url)) {
+        NSWorkspace::sharedWorkspace().openURL(&url);
+    }
+}
+
 /// Open a file in the default text editor: a `.toml` file has no
 /// application of its own to open it with.
 pub fn open_in_editor(path: &Path) {

@@ -5,6 +5,8 @@ mod app;
 #[cfg(target_os = "macos")]
 mod icon;
 #[cfg(target_os = "macos")]
+mod install;
+#[cfg(target_os = "macos")]
 mod menu;
 #[cfg(target_os = "macos")]
 mod native;
