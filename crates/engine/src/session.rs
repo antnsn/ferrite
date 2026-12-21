@@ -102,6 +102,8 @@ pub struct TorrentFile {
     pub length: u64,
     /// Excluded from the download.
     pub skipped: bool,
+    /// Bytes of this file that are downloaded and verified.
+    pub completed: u64,
 }
 
 /// Choices made when adding a torrent; the defaults follow the settings.
@@ -352,11 +354,27 @@ impl Session {
     pub fn files(&self, hash: &InfoHash) -> Result<Vec<TorrentFile>, Error> {
         let Entry::Torrent(t) = self.entry(hash)? else { return Ok(Vec::new()) };
         let st = t.state.lock().unwrap();
+        // The part of each verified piece that lies inside the file.
+        let piece = t.meta.piece_length as u64;
+        let completed = |f: &crate::metainfo::FileEntry| {
+            if f.length == 0 || piece == 0 {
+                return 0;
+            }
+            let (first, last) = ((f.offset / piece) as u32, ((f.offset + f.length - 1) / piece) as u32);
+            (first..=last)
+                .filter(|&i| st.have.get(i))
+                .map(|i| {
+                    let from = t.meta.piece_offset(i).max(f.offset);
+                    let to = (t.meta.piece_offset(i) + t.meta.piece_size(i) as u64).min(f.offset + f.length);
+                    to.saturating_sub(from)
+                })
+                .sum()
+        };
         Ok(t.meta
             .files
             .iter()
             .zip(&st.skip)
-            .map(|(f, &skipped)| TorrentFile { path: f.path.clone(), length: f.length, skipped })
+            .map(|(f, &skipped)| TorrentFile { path: f.path.clone(), length: f.length, skipped, completed: completed(f) })
             .collect())
     }
 
@@ -610,6 +628,14 @@ impl Session {
     pub fn trackers(&self, hash: &InfoHash) -> Result<Vec<crate::TrackerStatus>, Error> {
         Ok(match self.entry(hash)? {
             Entry::Torrent(t) => t.trackers.lock().unwrap().clone(),
+            Entry::Magnet(_) => Vec::new(),
+        })
+    }
+
+    /// The peers a torrent is connected to, fastest first.
+    pub fn peers(&self, hash: &InfoHash) -> Result<Vec<crate::PeerInfo>, Error> {
+        Ok(match self.entry(hash)? {
+            Entry::Torrent(t) => t.state.lock().unwrap().peer_list(t.meta.piece_count()),
             Entry::Magnet(_) => Vec::new(),
         })
     }

@@ -20,6 +20,7 @@ mod transport;
 mod utp;
 pub mod tracker;
 pub use tracker::TrackerStatus;
+pub use torrent::PeerInfo;
 pub mod wire;
 
 pub use ipfilter::IpFilter;

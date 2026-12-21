@@ -227,7 +227,7 @@ mod tests {
     use ferrite_engine::create_torrent;
 
     fn files(list: &[(&str, u64)]) -> Vec<TorrentFile> {
-        list.iter().map(|(p, n)| TorrentFile { path: PathBuf::from(p), length: *n, skipped: false }).collect()
+        list.iter().map(|(p, n)| TorrentFile { path: PathBuf::from(p), length: *n, skipped: false, completed: *n }).collect()
     }
 
     #[test]

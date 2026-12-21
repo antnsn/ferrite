@@ -98,7 +98,8 @@ characters.
 | `torrents.get` | `hash` | one torrent, with `trackers`: for each one `url` (without its path, which holds the passkey), `state` (`waiting`, `working`, `error`), `last_announce` and `next_announce` (Unix seconds), `error` (the tracker's own words when it refuses), and `peers`, `seeders`, `leechers` from its last answer |
 | `torrents.inspect` | `data_base64` (a `.torrent` file) | name, size, files, default save path; adds nothing |
 | `torrents.add` | `source` (magnet link, info-hash, or path to a `.torrent` on Ferrite's machine) **or** `data_base64`; optional `save_path`, `paused`, `category`, `tags`, `skip_check` (trust the data in `save_path` instead of hashing it; `.torrent` only), and with `data_base64` also `skip` (file indices) | the new torrent |
-| `torrents.files` | `hash` | array of `{index, path, size_bytes, download}` |
+| `torrents.files` | `hash` | array of `{index, path, size_bytes, completed_bytes, download}` |
+| `torrents.peers` | `hash` | the connected peers, fastest first: `{address, client, progress, download_rate, upload_rate, downloaded_bytes, uploaded_bytes, outgoing, encrypted}` |
 | `torrents.select_files` | `hash` and either `download` or `skip` (file indices) | counts |
 | `torrents.pause`, `torrents.resume` | `hash`, `hashes` (array) or `all: true` | `{affected}` |
 | `torrents.queue` | `hash`, `to`: `top`, `up`, `down`, `bottom` | `{position}` |

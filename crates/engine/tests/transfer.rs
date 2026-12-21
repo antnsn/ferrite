@@ -956,3 +956,47 @@ async fn tracker_status_is_reported() {
     assert!(dead.state == "error" && !why.contains("announce") && !why.contains("127.0.0.1:9/"), "no URL in the message: {why}");
     session.shutdown();
 }
+
+/// The peer list says who is at the other end and how the transfer with
+/// each is going, and every file knows how much of it has arrived.
+#[tokio::test(flavor = "multi_thread")]
+async fn peers_and_file_progress_are_reported() {
+    let seed_dir = tempfile::tempdir().unwrap();
+    let leech_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(seed_dir.path().join("set")).unwrap();
+    std::fs::write(seed_dir.path().join("set/a.bin"), random_bytes(300_000)).unwrap();
+    std::fs::write(seed_dir.path().join("set/b.bin"), random_bytes(500_000)).unwrap();
+    let torrent = create_torrent(&seed_dir.path().join("set"), 32768, &[]).unwrap();
+    let rt = tokio::runtime::Handle::current();
+    let seeder = Session::new(config(seed_dir.path(), None), rt.clone()).unwrap();
+    let hash = seeder.add_torrent_bytes(&torrent, None).unwrap();
+    wait_for(&seeder, &hash, TorrentState::Seeding).await;
+    assert!(seeder.files(&hash).unwrap().iter().all(|f| f.completed == f.length), "a seed has every file whole");
+
+    let leecher = Session::new(config(leech_dir.path(), None), rt).unwrap();
+    let options = ferrite_engine::AddOptions { paused: Some(true), ..Default::default() };
+    leecher.add_torrent_with(&torrent, options).unwrap();
+    assert!(leecher.peers(&hash).unwrap().is_empty());
+    assert!(leecher.files(&hash).unwrap().iter().all(|f| f.completed == 0));
+    leecher.set_rate_limits(&hash, 200_000, 0).unwrap();
+    leecher.resume(&hash).unwrap();
+    leecher.add_peer(&hash, ([127, 0, 0, 1], seeder.listen_port()).into()).unwrap();
+
+    // Part of the way through: one peer each, seen from both ends.
+    wait_until("the download to be under way", || {
+        leecher.peers(&hash).unwrap().first().is_some_and(|p| p.downloaded > 100_000 && p.down_rate > 0)
+            && seeder.peers(&hash).unwrap().first().is_some_and(|p| p.uploaded > 100_000 && p.progress > 0.0)
+    })
+    .await;
+    let ours = &leecher.peers(&hash).unwrap()[0];
+    assert!(ours.client.starts_with("Ferrite "), "{}", ours.client);
+    assert_eq!((ours.addr.port(), ours.outgoing, ours.progress), (seeder.listen_port(), true, 1.0));
+    let theirs = &seeder.peers(&hash).unwrap()[0];
+    assert!(theirs.client.starts_with("Ferrite ") && !theirs.outgoing && theirs.progress < 1.0 && theirs.downloaded == 0);
+    let files = leecher.files(&hash).unwrap();
+    let got: u64 = files.iter().map(|f| f.completed).sum();
+    assert!(got > 0 && got < 800_000 && files.iter().all(|f| f.completed <= f.length), "{files:?}");
+
+    wait_for(&leecher, &hash, TorrentState::Seeding).await;
+    assert!(leecher.files(&hash).unwrap().iter().all(|f| f.completed == f.length));
+}

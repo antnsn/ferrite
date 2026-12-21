@@ -89,11 +89,83 @@ pub(crate) enum BlockResult {
 }
 
 pub(crate) struct PeerEntry {
-    #[allow(dead_code)] // surfaced once the UI grows a peers tab
     pub addr: SocketAddr,
     /// Address the peer accepts connections on, if known; shared via PEX.
     pub listen: Option<SocketAddr>,
     pub seed: bool,
+    /// The program at the other end, as far as it has said.
+    pub client: String,
+    /// We dialed it, rather than it us.
+    pub outgoing: bool,
+    pub encrypted: bool,
+    /// Kept by the connection's own task, read for the peer list.
+    pub stats: Arc<PeerStats>,
+}
+
+/// Running figures of one connection.
+#[derive(Default)]
+pub(crate) struct PeerStats {
+    pub downloaded: AtomicU64,
+    pub uploaded: AtomicU64,
+    /// Bytes a second, smoothed.
+    pub down_rate: AtomicU64,
+    pub up_rate: AtomicU64,
+    /// Pieces the peer has.
+    pub pieces: std::sync::atomic::AtomicU32,
+}
+
+/// A connected peer, for the user to read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PeerInfo {
+    pub addr: SocketAddr,
+    pub client: String,
+    /// 0.0 to 1.0 of the torrent.
+    pub progress: f64,
+    pub down_rate: u64,
+    pub up_rate: u64,
+    pub downloaded: u64,
+    pub uploaded: u64,
+    pub outgoing: bool,
+    pub encrypted: bool,
+}
+
+/// Name a client from its peer id: `-qB5030-…` is qBittorrent 5.0.3.
+pub(crate) fn client_name(peer_id: &[u8; 20]) -> String {
+    let known = |code: &[u8]| {
+        Some(match code {
+            b"FE" => "Ferrite",
+            b"qB" => "qBittorrent",
+            b"TR" => "Transmission",
+            b"DE" => "Deluge",
+            b"lt" | b"LT" => "libtorrent",
+            b"UT" => "µTorrent",
+            b"BT" => "BitTorrent",
+            b"AZ" => "Vuze",
+            b"BI" => "BiglyBT",
+            b"TX" => "Tixati",
+            b"FD" => "Free Download Manager",
+            b"KT" => "KTorrent",
+            b"WW" => "WebTorrent",
+            b"XL" => "Xunlei",
+            _ => return None,
+        })
+    };
+    let digit = |b: u8| match b {
+        b'0'..=b'9' => Some((b - b'0') as u32),
+        b'A'..=b'Z' => Some((b - b'A') as u32 + 10),
+        b'a'..=b'z' => Some((b - b'a') as u32 + 10),
+        _ => None,
+    };
+    if peer_id[0] == b'-' && peer_id[7] == b'-' {
+        let code = &peer_id[1..3];
+        let name = known(code).map(str::to_string).unwrap_or_else(|| String::from_utf8_lossy(code).into_owned());
+        if let (Some(a), Some(b), Some(c)) = (digit(peer_id[3]), digit(peer_id[4]), digit(peer_id[5])) {
+            return format!("{name} {a}.{b}.{c}");
+        }
+        return name;
+    }
+    let text: String = peer_id.iter().take_while(|b| b.is_ascii_graphic()).map(|b| *b as char).collect();
+    if text.len() >= 2 { text } else { "Unknown".into() }
 }
 
 pub(crate) struct State {
@@ -201,11 +273,35 @@ impl State {
         self.wanted[index as usize] && !self.have.get(index)
     }
 
-    pub fn register_peer(&mut self, addr: SocketAddr, listen: Option<SocketAddr>) -> u64 {
+    pub fn register_peer(&mut self, addr: SocketAddr, outgoing: bool, encrypted: bool, client: String) -> (u64, Arc<PeerStats>) {
         let id = self.next_conn;
         self.next_conn += 1;
-        self.peers.insert(id, PeerEntry { addr, listen, seed: false });
-        id
+        let stats = Arc::new(PeerStats::default());
+        // Only an address we dialed is known to accept connections.
+        let listen = outgoing.then_some(addr);
+        self.peers.insert(id, PeerEntry { addr, listen, seed: false, client, outgoing, encrypted, stats: stats.clone() });
+        (id, stats)
+    }
+
+    /// The connected peers, fastest first.
+    pub fn peer_list(&self, pieces: u32) -> Vec<PeerInfo> {
+        let mut list: Vec<PeerInfo> = self
+            .peers
+            .values()
+            .map(|p| PeerInfo {
+                addr: p.addr,
+                client: p.client.clone(),
+                progress: if pieces == 0 { 0.0 } else { p.stats.pieces.load(Ordering::Relaxed) as f64 / pieces as f64 },
+                down_rate: p.stats.down_rate.load(Ordering::Relaxed),
+                up_rate: p.stats.up_rate.load(Ordering::Relaxed),
+                downloaded: p.stats.downloaded.load(Ordering::Relaxed),
+                uploaded: p.stats.uploaded.load(Ordering::Relaxed),
+                outgoing: p.outgoing,
+                encrypted: p.encrypted,
+            })
+            .collect();
+        list.sort_by(|a, b| (b.down_rate + b.up_rate).cmp(&(a.down_rate + a.up_rate)).then(a.addr.cmp(&b.addr)));
+        list
     }
 
     pub fn add_candidates(&mut self, addrs: impl IntoIterator<Item = SocketAddr>) {

@@ -908,9 +908,31 @@ pub fn call_as(ctrl: &Controller, method: &str, params: &Value, access: Access) 
                 .map_err(e)?
                 .iter()
                 .enumerate()
-                .map(|(i, f)| json!({ "index": i, "path": f.path.to_string_lossy(), "size_bytes": f.length, "download": !f.skipped }))
+                .map(|(i, f)| json!({ "index": i, "path": f.path.to_string_lossy(), "size_bytes": f.length, "completed_bytes": f.completed, "download": !f.skipped }))
                 .collect();
             Ok(Value::Array(files))
+        }
+        "torrents.peers" => {
+            let hash = find_hash(&s.torrents(), str_param(params, "hash")?)?;
+            let peers: Vec<Value> = s
+                .peers(&hash)
+                .map_err(e)?
+                .iter()
+                .map(|p| {
+                    json!({
+                        "address": p.addr.to_string(),
+                        "client": p.client,
+                        "progress": p.progress,
+                        "download_rate": p.down_rate,
+                        "upload_rate": p.up_rate,
+                        "downloaded_bytes": p.downloaded,
+                        "uploaded_bytes": p.uploaded,
+                        "outgoing": p.outgoing,
+                        "encrypted": p.encrypted,
+                    })
+                })
+                .collect();
+            Ok(Value::Array(peers))
         }
         "torrents.select_files" => {
             let hash = find_hash(&s.torrents(), str_param(params, "hash")?)?;

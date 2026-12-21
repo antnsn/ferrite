@@ -37,7 +37,7 @@ fn target_schema() -> Value {
     })
 }
 
-const TOOLS: [Tool; 22] = [
+const TOOLS: [Tool; 23] = [
     Tool {
         name: "ferrite_status",
         method: "status",
@@ -96,6 +96,14 @@ const TOOLS: [Tool; 22] = [
         name: "list_files",
         method: "torrents.files",
         description: "The files inside a torrent: index, path, size and whether each is selected for download.",
+        schema: || json!({ "type": "object", "properties": { "hash": { "type": "string" } }, "required": ["hash"] }),
+        read_only: true,
+        destructive: false,
+    },
+    Tool {
+        name: "list_peers",
+        method: "torrents.peers",
+        description: "The peers a torrent is connected to, fastest first: address, client, how much of the torrent each has, and the transfer rates.",
         schema: || json!({ "type": "object", "properties": { "hash": { "type": "string" } }, "required": ["hash"] }),
         read_only: true,
         destructive: false,

@@ -197,7 +197,6 @@ impl Secured {
 
     /// Whether the payload is RC4-encrypted (the handshake may have been
     /// obfuscated either way).
-    #[cfg(test)]
     pub fn encrypted(&self) -> bool {
         self.enc.is_some()
     }

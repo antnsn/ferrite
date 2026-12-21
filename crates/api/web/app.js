@@ -60,6 +60,8 @@ const ICONS = {
   bolt: '<path d="M9 2L4 9h3.5L7 14l5-7H8.5z"/>',
   alert: '<circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.5M8 11h.01"/>',
   folder: '<path d="M2.5 12.5v-9h4l1.5 1.5h5.5v7.5z"/>',
+  fold: '<path d="M4 6l4 4 4-4"/>',
+  unfold: '<path d="M4 10l4-4 4 4"/>',
 };
 function icon(name) {
   const el = h('span', { class: 'ico', 'aria-hidden': 'true' });
@@ -182,6 +184,7 @@ function showMain() {
     remove: tool('remove', 'Remove', () => showRemove(), 'danger'),
     filters: h('div', { class: 'filters' }),
     side: h('nav', { class: 'side', 'aria-label': 'Filters' }),
+    pane: makePane(),
     head: h('tr'),
     body: h('tbody'),
     empty: h('div', { class: 'empty' }),
@@ -201,7 +204,7 @@ function showMain() {
   const table = h('table', {}, h('thead', {}, ui.head), ui.body);
   const list = h('div', { class: 'list', onclick: (e) => { if (e.target === list || e.target === ui.empty) select(null); } }, table, ui.empty);
   // Wide windows get the sidebar; narrow ones the row of chips instead.
-  $app.replaceChildren(header, h('div', { class: 'body' }, ui.side, h('div', { class: 'main' }, ui.filters, list)), ui.foot);
+  $app.replaceChildren(header, h('div', { class: 'body' }, ui.side, h('div', { class: 'main' }, ui.filters, list, ui.pane.el)), ui.foot);
   state.rows.clear();
 
   // Dropping .torrent files anywhere opens the add dialog with them.
@@ -298,6 +301,8 @@ function render() {
       labelFilter('All tags', 'No tags', tags, state.tag, (v) => { state.tag = v; render(); })].filter(Boolean));
   }
 
+  renderPane();
+
   ui.head.replaceChildren(...COLUMNS.map((c) =>
     h('th', { class: c.cls, onclick: () => {
       state.sort = { key: c.key, dir: state.sort.key === c.key ? -state.sort.dir : 1 };
@@ -345,6 +350,156 @@ function render() {
         onclick: async () => { if (await act('settings.set', { key: 'speed.use_alt_limits', value: !s.alt_limits })) refresh(); } },
         s.alt_limits ? 'Alternative limits on' : 'Alternative limits'),
       h('span', {}, 'Ferrite ' + s.version)].filter(Boolean));
+  }
+}
+
+// ---------- details pane ----------
+//
+// Under the list, for the one torrent that is selected: what it is doing,
+// what its trackers said, who it is connected to, and its files. Changing
+// a torrent's settings stays in the Details dialog.
+
+const PANE_TABS = [['general', 'General'], ['trackers', 'Trackers'], ['peers', 'Peers'], ['files', 'Files']];
+const stored = (key, fallback) => { try { return localStorage.getItem('ferrite.pane.' + key) ?? fallback; } catch { return fallback; } };
+const store = (key, value) => { try { localStorage.setItem('ferrite.pane.' + key, String(value)); } catch { /* private mode */ } };
+const pane = {
+  tab: PANE_TABS.some(([id]) => id === stored('tab', '')) ? stored('tab', '') : 'general',
+  open: stored('open', '1') !== '0',
+  height: Math.min(Math.max(Number(stored('height', 260)) || 260, 140), 700),
+  turn: 0,
+};
+// Room for a pane at all: not on a phone.
+const paneFits = () => window.matchMedia('(min-width: 900px) and (min-height: 520px)').matches;
+
+function makePane() {
+  const body = h('div', { class: 'pane-body' });
+  const tabs = PANE_TABS.map(([id, label]) => h('button', { class: 'tab', type: 'button', role: 'tab',
+    onclick: () => { pane.tab = id; pane.open = true; store('tab', id); store('open', 1); renderPane(); } }, label));
+  const fold = h('button', { class: 'btn ghost compact', type: 'button',
+    onclick: () => { pane.open = !pane.open; store('open', pane.open ? 1 : 0); renderPane(); } });
+  const title = h('span', { class: 'pane-title' });
+  const grip = h('div', { class: 'grip', role: 'separator', 'aria-orientation': 'horizontal', 'aria-label': 'Resize the details' });
+  const el = h('section', { class: 'pane', hidden: true, 'aria-label': 'Details of the selected torrent' },
+    grip, h('div', { class: 'pane-head', role: 'tablist' }, tabs, title, h('span', { class: 'spacer' }), fold), body);
+  grip.onpointerdown = (e) => {
+    if (!pane.open) return;
+    grip.setPointerCapture(e.pointerId);
+    const [from, start] = [e.clientY, pane.height];
+    grip.onpointermove = (m) => {
+      pane.height = Math.round(Math.min(Math.max(start + from - m.clientY, 140), window.innerHeight * 0.65));
+      el.style.height = pane.height + 'px';
+    };
+    grip.onpointerup = () => { grip.onpointermove = grip.onpointerup = null; store('height', pane.height); };
+  };
+  return { el, body, tabs, fold, title, shape: '' };
+}
+
+// One table of the pane. A cell is text, or { bar, text } for progress, or
+// { check, change } for a tick box. Drawn once and then updated in place,
+// so a tick box is never replaced under the pointer.
+function paneTable(shape, columns, rows, empty) {
+  const p = ui.pane;
+  if (!rows.length) { p.shape = ''; p.body.replaceChildren(h('div', { class: 'pane-empty' }, empty)); return; }
+  shape += ':' + rows.length;
+  if (p.shape !== shape) {
+    p.shape = shape;
+    p.body.replaceChildren(h('table', { class: 'ptable' },
+      h('thead', {}, h('tr', {}, columns.map(([label, cls]) => h('th', { class: cls || '' }, label)))),
+      h('tbody', {}, rows.map((row) => h('tr', {}, row.map((cell, i) => {
+        const td = h('td', { class: columns[i][1] || '' });
+        if (cell && cell.bar != null) td.append(h('span', { class: 'cellbar' }, h('span', { class: 'bar' }, h('i')), h('span', { class: 'num' })));
+        else if (cell && cell.check != null) td.append(h('input', { type: 'checkbox', 'aria-label': 'Download this file' }));
+        return td;
+      }))))));
+  }
+  const trs = p.body.querySelectorAll('tbody tr');
+  rows.forEach((row, r) => row.forEach((cell, c) => {
+    const td = trs[r].children[c];
+    if (cell && cell.bar != null) {
+      td.querySelector('i').style.width = (cell.bar * 100).toFixed(1) + '%';
+      td.querySelector('.num').textContent = cell.text;
+    } else if (cell && cell.check != null) {
+      const box = td.firstChild;
+      box.checked = cell.check;
+      box.onchange = () => cell.change(box.checked);
+    } else {
+      const text = cell == null ? '' : String(cell);
+      if (td.textContent !== text) { td.textContent = text; td.title = text.length > 28 ? text : ''; }
+      td.classList.toggle('bad', !!(cell && cell.bad));
+    }
+  }));
+}
+
+const clock = (at) => (at ? new Date(at * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '');
+const percent = (x) => (x * 100).toFixed(1) + '%';
+const bad = (text) => Object.assign(new String(text), { bad: true });
+
+async function renderPane() {
+  const p = ui.pane;
+  const t = state.selected.size === 1 && paneFits() ? state.torrents.find((x) => state.selected.has(x.hash)) : null;
+  p.el.hidden = !t;
+  if (!t) { p.shape = ''; return; }
+  p.el.style.height = pane.open ? pane.height + 'px' : '';
+  p.el.classList.toggle('folded', !pane.open);
+  p.tabs.forEach((b, i) => { const on = pane.open && PANE_TABS[i][0] === pane.tab; b.classList.toggle('on', on); b.setAttribute('aria-selected', String(on)); });
+  p.fold.replaceChildren(icon(pane.open ? 'fold' : 'unfold'));
+  p.fold.title = pane.open ? 'Hide the details' : 'Show the details';
+  p.fold.setAttribute('aria-label', p.fold.title);
+  p.title.textContent = t.name;
+  if (!pane.open) { p.shape = ''; p.body.replaceChildren(); return; }
+
+  const turn = ++pane.turn;
+  // Only the newest answer is drawn: the selection may have moved on.
+  const ask = async (method) => { try { const got = await rpc(method, { hash: t.hash }); return turn === pane.turn ? got : null; } catch { return null; } };
+  const shape = t.hash + ':' + pane.tab;
+  if (pane.tab === 'general') {
+    const done = t.size_bytes > 0 && t.completed_bytes === t.size_bytes;
+    const items = [
+      ['Status', statusOf(t)[1]], ['Progress', percent(t.progress)],
+      ['Size', done ? bytes(t.size_bytes) : `${bytes(t.completed_bytes)} of ${bytes(t.size_bytes)}`],
+      ['Downloaded', bytes(t.downloaded_bytes)], ['Uploaded', bytes(t.uploaded_bytes)], ['Ratio', ratio(t) || '0.00'],
+      ['Download speed', rate(t.download_rate) || '0 B/s'], ['Upload speed', rate(t.upload_rate) || '0 B/s'],
+      ['Time left', t.eta_seconds != null ? eta(t.eta_seconds) : '–'],
+      ['Peers', `${t.peers} connected, ${t.seeds} of them seeds`],
+      ['Category', t.category || '–'], ['Tags', t.tags.join(', ') || '–'],
+      ['Save path', t.save_path], t.download_path ? ['Downloading in', t.download_path] : null,
+      ['Info-hash', t.hash],
+    ].filter(Boolean);
+    if (p.shape !== shape + ':' + items.length) {
+      p.shape = shape + ':' + items.length;
+      p.body.replaceChildren(h('dl', { class: 'facts' }, items.map(([k]) => h('div', {}, h('dt', {}, k), h('dd')))));
+    }
+    p.body.querySelectorAll('dd').forEach((dd, i) => { if (dd.textContent !== items[i][1]) dd.textContent = items[i][1]; });
+  } else if (pane.tab === 'trackers') {
+    const got = await ask('torrents.get');
+    if (!got) return;
+    paneTable(shape, [['Tracker'], ['Status'], ['Peers', 'r'], ['Seeds', 'r'], ['Downloading', 'r'], ['Last announce', 'r'], ['Next announce', 'r']],
+      (got.trackers || []).map((k) => [k.url,
+        k.state === 'error' ? bad(k.error || 'Error') : k.state === 'working' ? 'Working' : 'Not asked yet',
+        k.state === 'working' ? k.peers : '', k.seeders ?? '', k.leechers ?? '', clock(k.last_announce), clock(k.next_announce)]),
+      t.state === 'fetching_metadata' ? 'The trackers are listed once the metadata has been fetched.' : 'This torrent has no trackers. Peers come from the DHT and peer exchange.');
+  } else if (pane.tab === 'peers') {
+    const got = await ask('torrents.peers');
+    if (!got) return;
+    paneTable(shape, [['Address'], ['Client'], ['Progress'], ['Down', 'r'], ['Up', 'r'], ['Downloaded', 'r'], ['Uploaded', 'r'], ['Connection']],
+      got.map((k) => [k.address, k.client, { bar: k.progress, text: percent(k.progress) }, rate(k.download_rate), rate(k.upload_rate),
+        k.downloaded_bytes ? bytes(k.downloaded_bytes) : '', k.uploaded_bytes ? bytes(k.uploaded_bytes) : '',
+        (k.outgoing ? 'Outgoing' : 'Incoming') + (k.encrypted ? ', encrypted' : '')]),
+      'Not connected to any peers.');
+  } else {
+    const got = await ask('torrents.files');
+    if (!got) return;
+    const parts = got.map((f) => f.path.split(/[\\/]/));
+    const cut = parts.length && parts.every((x) => x.length > 1 && x[0] === parts[0][0]) ? parts[0][0].length + 1 : 0;
+    const choose = async (index, on) => {
+      const skip = got.filter((f) => (f.index === index ? !on : !f.download)).map((f) => f.index);
+      await act('torrents.select_files', { hash: t.hash, skip });
+      refresh();
+    };
+    paneTable(shape, [['', 'tick'], ['File'], ['Size', 'r'], ['Progress']],
+      got.map((f) => [{ check: f.download, change: (on) => choose(f.index, on) }, f.path.slice(cut), bytes(f.size_bytes),
+        { bar: f.size_bytes ? f.completed_bytes / f.size_bytes : 1, text: percent(f.size_bytes ? f.completed_bytes / f.size_bytes : 1) }]),
+      'The file list is known once the metadata has been fetched.');
   }
 }
 

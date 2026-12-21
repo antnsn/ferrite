@@ -84,6 +84,10 @@ async fn write_loop(mut wr: SecuredWrite, mut rx: mpsc::Receiver<Message>) {
 struct Peer {
     t: Arc<Torrent>,
     conn: u64,
+    /// This connection's figures, for the peer list.
+    stats: Arc<crate::torrent::PeerStats>,
+    sent_this_tick: u64,
+    up_rate: f64,
     addr: SocketAddr,
     /// Extension message ids the peer assigned (0 = unsupported).
     their_metadata_id: u8,
@@ -118,6 +122,7 @@ pub(crate) async fn run_peer(
     outgoing: bool,
 ) {
     ctx.live.connections.fetch_add(1, Ordering::Relaxed);
+    let encrypted = stream.encrypted();
     let (rd, wr) = stream.split();
     let (out_tx, out_rx) = mpsc::channel::<Message>(256);
     let (in_tx, mut in_rx) = mpsc::channel::<Message>(64);
@@ -127,11 +132,10 @@ pub(crate) async fn run_peer(
     let mut ctl = t.control.subscribe();
     // Subscribe before snapshotting our bitfield so no HAVE falls in between.
     let mut have_rx = t.have_tx.subscribe();
-    let (conn, our_bits) = {
+    let (conn, stats, our_bits) = {
         let mut st = t.state.lock().unwrap();
-        // Only an address we dialed is known to accept connections.
-        let conn = st.register_peer(addr, outgoing.then_some(addr));
-        (conn, (st.have.count() > 0).then(|| st.have.as_bytes().to_vec()))
+        let (conn, stats) = st.register_peer(addr, outgoing, encrypted, crate::torrent::client_name(&hs.peer_id));
+        (conn, stats, (st.have.count() > 0).then(|| st.have.as_bytes().to_vec()))
     };
 
     let now = Instant::now();
@@ -139,6 +143,9 @@ pub(crate) async fn run_peer(
         bits: Bitfield::new(t.meta.piece_count()),
         t: t.clone(),
         conn,
+        stats,
+        sent_this_tick: 0,
+        up_rate: 0.0,
         addr,
         their_metadata_id: 0,
         their_pex_id: 0,
@@ -294,6 +301,7 @@ impl Peer {
                 // Slow start: grow with every block until the next tick re-estimates.
                 self.pipeline = (self.pipeline + 1).min(MAX_PIPELINE).min(self.their_reqq);
                 self.t.downloaded.fetch_add(data.len() as u64, Ordering::Relaxed);
+                self.stats.downloaded.fetch_add(data.len() as u64, Ordering::Relaxed);
                 self.ctx.live.down.take(data.len() as u64).await;
                 self.t.down_limit.take(data.len() as u64).await;
                 let result = self.t.state.lock().unwrap().on_block(&self.t.meta, index, begin, &data);
@@ -309,6 +317,7 @@ impl Peer {
     /// Account for pieces in `range` the peer just announced. Returns whether
     /// any of them is one we still need.
     fn learned_pieces(&mut self, range: std::ops::Range<u32>) -> Result<bool, Disconnect> {
+        self.stats.pieces.store(self.bits.count(), Ordering::Relaxed);
         let mut st = self.t.state.lock().unwrap();
         let mut wanted = false;
         for i in range {
@@ -391,12 +400,18 @@ impl Peer {
         let Ok(Ok(data)) = read else { return Ok(()) };
         self.send(Message::Piece { index, begin, data }).await?;
         self.t.uploaded.fetch_add(length as u64, Ordering::Relaxed);
+        self.stats.uploaded.fetch_add(length as u64, Ordering::Relaxed);
+        self.sent_this_tick += length as u64;
         Ok(())
     }
 
     async fn tick(&mut self) -> Flow {
         self.rate = self.rate * 0.5 + self.bytes_this_tick as f64 * 0.5;
         self.bytes_this_tick = 0;
+        self.up_rate = self.up_rate * 0.5 + self.sent_this_tick as f64 * 0.5;
+        self.sent_this_tick = 0;
+        self.stats.down_rate.store(self.rate as u64, Ordering::Relaxed);
+        self.stats.up_rate.store(self.up_rate as u64, Ordering::Relaxed);
         // Keep roughly two seconds of requests in flight.
         self.pipeline =
             ((self.rate / BLOCK_SIZE as f64 * 2.0) as usize).clamp(MIN_PIPELINE, MAX_PIPELINE).min(self.their_reqq);
@@ -492,6 +507,13 @@ impl Peer {
                 };
                 self.their_metadata_id = ext_id(b"ut_metadata");
                 self.their_pex_id = ext_id(b"ut_pex");
+                // The client's own name for itself beats our reading of its peer id.
+                if let Some(name) = d.get(b"v").and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty() && v.len() <= 64) {
+                    let name: String = name.chars().filter(|c| !c.is_control()).collect();
+                    if let Some(entry) = self.t.state.lock().unwrap().peers.get_mut(&self.conn) {
+                        entry.client = name;
+                    }
+                }
                 if let Some(reqq) = d.get(b"reqq").and_then(Value::as_int) {
                     self.their_reqq = (reqq.clamp(1, MAX_PIPELINE as i64)) as usize;
                 }
