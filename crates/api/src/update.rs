@@ -144,6 +144,9 @@ pub enum State {
 struct Inner {
     state: State,
     error: Option<String>,
+    /// A version that did not install. It is not tried again by itself:
+    /// a copy that can never take it would fetch it at every look.
+    failed: Option<String>,
 }
 
 pub struct Updater {
@@ -186,7 +189,7 @@ impl Updater {
             .build()
             .unwrap_or_default();
         Updater {
-            inner: Mutex::new(Inner { state: State::Idle, error: None }),
+            inner: Mutex::new(Inner { state: State::Idle, error: None, failed: None }),
             target,
             key,
             base,
@@ -249,7 +252,8 @@ impl Updater {
         if matches!(self.state(), State::Working { .. }) {
             return;
         }
-        if install && self.can_install() {
+        let failed_before = self.inner.lock().unwrap().failed.as_deref() == Some(manifest.version.as_str());
+        if install && self.can_install() && !failed_before {
             self.install_manifest(manifest).await;
         } else {
             self.set(State::Available { version: manifest.version });
@@ -284,6 +288,7 @@ impl Updater {
         match inner_result {
             Ok(()) => inner.state = State::Ready { version },
             Err(e) => {
+                inner.failed = Some(version.clone());
                 inner.state = State::Available { version };
                 inner.error = Some(e);
             }
@@ -458,6 +463,13 @@ mod tests {
         assert_eq!(u.state(), State::Available { version: "0.2.0".into() });
         assert!(u.take_error().unwrap().contains("checksum"));
         assert_eq!(applied.load(Ordering::SeqCst), 0);
+
+        // The next look does not fetch the same version again by itself:
+        // it waits for the user, or for a newer release.
+        let manifest = u.check().await.unwrap().unwrap();
+        u.found(manifest, true).await;
+        assert_eq!(u.state(), State::Available { version: "0.2.0".into() });
+        assert_eq!(u.take_error(), None, "nothing was tried, so nothing failed");
     }
 
     #[tokio::test(flavor = "multi_thread")]
