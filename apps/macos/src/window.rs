@@ -669,10 +669,10 @@ define_class!(
     }
 
     unsafe impl NSMenuItemValidation for Delegate {
-        /// Adding and searching are not offered while the settings, a panel
-        /// or a dialog cover the list, as the toolbar is not there then
-        /// either. What acts on torrents also wants one selected: disabled,
-        /// not hidden.
+        /// Adding is not offered while the settings, a panel or a dialog
+        /// cover the list, as the toolbar is not there then either. Find
+        /// stays on the settings page, which has a search of its own. What
+        /// acts on torrents also wants one selected: disabled, not hidden.
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
             let action = item.action();
@@ -680,8 +680,10 @@ define_class!(
             let covered = app::input_state().0;
             if is(sel!(torrentCommand:)) || is(sel!(torrentCategory:)) {
                 !covered && app::has_selection()
-            } else if is(sel!(openTorrent:)) || is(sel!(addMagnet:)) || is(sel!(findTorrent:)) {
+            } else if is(sel!(openTorrent:)) || is(sel!(addMagnet:)) {
                 !covered
+            } else if is(sel!(findTorrent:)) {
+                app::can_find()
             } else {
                 true
             }

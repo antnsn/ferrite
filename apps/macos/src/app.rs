@@ -613,6 +613,12 @@ pub fn caret() -> Option<Rect> {
     with_app(|app| app.view.caret()).flatten()
 }
 
+/// Whether Edit > Find has a field to go to: the search of the list, or the
+/// settings' own while that page is open. A panel or a dialog covers both.
+pub fn can_find() -> bool {
+    with_app(|app| !app.view.dialog_open() && !app.view.panel_open()) == Some(true)
+}
+
 /// Edit > Find: put the caret in the search field.
 pub fn focus_search() {
     if with_app(|app| app.view.focus_search()) == Some(true) {
