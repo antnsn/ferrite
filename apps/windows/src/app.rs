@@ -1152,7 +1152,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 KillTimer(hwnd, REFRESH_TIMER);
                 PostQuitMessage(0);
             }
-            WM_ERASEBKGND => return 1,
+            // The GPU paints every pixel, but during a fast resize Windows
+            // shows the newly uncovered strip before the next frame arrives.
+            // Left alone that strip is white; give it the window's colour.
+            WM_ERASEBKGND => {
+                if let Some(ferrite_ui::scene::Rgba(r, g, b, _)) = with_app(|app| app.view.theme.bg) {
+                    let mut area: RECT = zeroed();
+                    GetClientRect(hwnd, &mut area);
+                    let brush = CreateSolidBrush(r as u32 | (g as u32) << 8 | (b as u32) << 16);
+                    FillRect(wparam as HDC, &area, brush);
+                    DeleteObject(brush as _);
+                }
+                return 1;
+            }
             WM_PAINT => {
                 let mut ps: PAINTSTRUCT = zeroed();
                 BeginPaint(hwnd, &mut ps);
