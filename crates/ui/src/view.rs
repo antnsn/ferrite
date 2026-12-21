@@ -160,6 +160,8 @@ pub enum Action {
     Browse { key: &'static str },
     CopyText(String),
     OpenConfigFile,
+    /// The update notice in the status bar was clicked; see [`View::set_update`].
+    Update,
     /// The open dialog wants a native folder picker; answer through [`View::dialog_mut`].
     DialogBrowse,
     /// The dialog was confirmed or dismissed; collect it with [`View::take_dialog`].
@@ -366,6 +368,7 @@ enum Hit {
     Side(usize),
     Header(usize),
     AltLimits,
+    Update,
     /// Index into the filtered, sorted order.
     Row(usize),
     List,
@@ -417,6 +420,8 @@ pub struct View {
     /// Shown on the settings page: how to register Ferrite with an MCP client.
     pub agent_command: String,
     pub config_path: String,
+    /// The update notice in the status bar: its text, and whether a click does something.
+    update: Option<(String, bool)>,
 }
 
 impl View {
@@ -454,6 +459,7 @@ impl View {
             ticks: 0,
             agent_command: String::new(),
             config_path: String::new(),
+            update: None,
         }
     }
 
@@ -966,6 +972,25 @@ impl View {
         if bar.w < 700.0 { Rect::default() } else { Rect::new(bar.right() - 236.0 - 16.0 - 158.0, bar.y + 4.0, 158.0, bar.h - 8.0) }
     }
 
+    /// Show, change or remove the update notice. `clickable` is false while
+    /// there is nothing for the user to do (an install in progress).
+    pub fn set_update(&mut self, notice: Option<(String, bool)>) -> bool {
+        let changed = self.update != notice;
+        self.update = notice;
+        changed
+    }
+
+    fn update_rect(&self) -> Rect {
+        let (bar, alt) = (self.status_bar(), self.alt_rect());
+        match &self.update {
+            Some((text, _)) if alt.w > 0.0 => {
+                let w = text.chars().count() as f32 * 6.6 + 28.0;
+                Rect::new(alt.x - 12.0 - w, bar.y + 4.0, w, bar.h - 8.0)
+            }
+            _ => Rect::default(),
+        }
+    }
+
     fn row_rect(&self, i: usize) -> Rect {
         let l = self.list();
         Rect::new(l.x, l.y + i as f32 * ROW_H - self.scroll, l.w, ROW_H)
@@ -994,6 +1019,9 @@ impl View {
                 .map_or(Hit::None, Hit::Side);
         }
         if self.status_bar().contains(x, y) {
+            if self.update_rect().contains(x, y) && self.update.as_ref().is_some_and(|u| u.1) {
+                return Hit::Update;
+            }
             return if self.alt_rect().contains(x, y) { Hit::AltLimits } else { Hit::None };
         }
         if self.header().contains(x, y) {
@@ -1268,6 +1296,7 @@ impl View {
                     Action::Redraw
                 }
             },
+            Hit::Update => Action::Update,
             Hit::AltLimits => {
                 Action::Set { key: "speed.use_alt_limits", value: (!self.config.speed.use_alt_limits).to_string() }
             }
@@ -1671,7 +1700,14 @@ impl View {
         }
         left.push_str(&format!("  ·  Port {}", self.port));
         let alt = self.alt_rect();
-        let left_w = if alt.w > 0.0 { alt.x - 32.0 } else { bar.w * 0.6 };
+        let update = self.update_rect();
+        let left_w = if update.w > 0.0 {
+            update.x - 32.0
+        } else if alt.w > 0.0 {
+            alt.x - 32.0
+        } else {
+            bar.w * 0.6
+        };
         if self.toast.is_some() {
             self.paint_toast(s);
         } else {
@@ -1689,6 +1725,13 @@ impl View {
             s.stroke(alt, if hot { th.hover } else { Rgba::TRANSPARENT }, 11.0, 1.0, edge);
             let label = if on { "Alternative limits on" } else { "Alternative limits off" };
             s.text(label, alt, TEXT_SMALL, ink, Font::Regular, Align::Center);
+        }
+
+        if let Some((text, clickable)) = self.update.as_ref().filter(|_| update.w > 0.0) {
+            let hot = *clickable && self.mouse.is_some_and(|(x, y)| update.contains(x, y)) && self.dialog.is_none() && self.panel.is_none();
+            let ink = if *clickable { th.blue } else { th.text_dim };
+            s.stroke(update, if hot { th.hover } else { Rgba::TRANSPARENT }, 11.0, 1.0, ink);
+            s.text(text.clone(), update, TEXT_SMALL, ink, Font::Regular, Align::Center);
         }
 
         let down: u64 = self.data.iter().map(|t| t.down_rate).sum();
@@ -1749,6 +1792,25 @@ mod tests {
     fn click(v: &mut View, x: f32, y: f32, mods: Modifiers) -> Action {
         v.mouse_down(x, y, MouseButton::Left, mods, false);
         v.mouse_up(x, y)
+    }
+
+    #[test]
+    fn the_update_notice_is_clickable_only_when_there_is_something_to_do() {
+        let mut v = view();
+        assert_eq!(v.update_rect(), Rect::default());
+        assert!(v.set_update(Some(("Update to 0.2.0".into(), true))));
+        assert!(!v.set_update(Some(("Update to 0.2.0".into(), true))), "the same notice is no change");
+        let r = v.update_rect();
+        assert!(r.w > 0.0 && r.right() < v.alt_rect().x, "it sits left of the limits switch");
+        let none = Modifiers::default();
+        assert_eq!(click(&mut v, r.x + 5.0, r.y + 5.0, none), Action::Update);
+        assert!(v.scene().texts.iter().any(|t| t.text == "Update to 0.2.0"));
+
+        v.set_update(Some(("Updating…".into(), false)));
+        let r = v.update_rect();
+        assert_ne!(click(&mut v, r.x + 5.0, r.y + 5.0, none), Action::Update);
+        v.set_update(None);
+        assert_eq!(v.update_rect(), Rect::default());
     }
 
     #[test]

@@ -178,6 +178,10 @@ pub struct Interface {
     pub close_to_tray: bool,
     pub start_minimized: bool,
     pub start_on_login: bool,
+    /// Open `.torrent` files and magnet links with Ferrite.
+    pub default_app: bool,
+    /// `auto`, `notify` or `off`.
+    pub updates: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -277,6 +281,8 @@ impl Default for Interface {
             close_to_tray: false,
             start_minimized: false,
             start_on_login: false,
+            default_app: false,
+            updates: "auto".into(),
         }
     }
 }
@@ -426,6 +432,8 @@ pub const FIELDS: &[Field] = &[
     Field { key: "interface.close_to_tray", label: "Close to tray", help: "Closing the window keeps Ferrite running in the notification area.", kind: Kind::Bool, restart: false, user_only: false },
     Field { key: "interface.start_minimized", label: "Start minimized", help: "Open without showing the main window.", kind: Kind::Bool, restart: false, user_only: false },
     Field { key: "interface.start_on_login", label: "Start on login", help: "Launch Ferrite when you sign in to your computer.", kind: Kind::Bool, restart: false, user_only: false },
+    Field { key: "interface.default_app", label: "Open torrent files and magnet links", help: "Make Ferrite the app that opens .torrent files and magnet links on this computer.", kind: Kind::Bool, restart: false, user_only: false },
+    Field { key: "interface.updates", label: "Updates", help: "Auto: new versions install themselves and take effect at the next start. Notify: only tell me. Off: never look.", kind: Kind::Choice(&["auto", "notify", "off"]), restart: false, user_only: false },
     Field { key: "agents.enabled", label: "Remote control", help: "Let the Ferrite CLI and AI agents (MCP) control this app. Local connections only, protected by a token.", kind: Kind::Bool, restart: true, user_only: false },
     Field { key: "agents.port", label: "Remote control port", help: "Loopback TCP port the control interface listens on.", kind: Kind::Int { min: 1, max: 65535, unit: "", zero: None }, restart: true, user_only: false },
     Field { key: "agents.allow_delete_files", label: "Agents may delete files", help: "Allow remote-control clients to delete downloaded data when removing a torrent.", kind: Kind::Bool, restart: false, user_only: true },

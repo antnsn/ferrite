@@ -12,6 +12,7 @@ pub mod mcp;
 mod policy;
 pub mod rss;
 pub mod server;
+pub mod update;
 mod qbit;
 pub mod web;
 
