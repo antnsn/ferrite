@@ -12,6 +12,7 @@ use serde_json::Value;
 
 use crate::dialog::{AddDialog, DialogAction};
 use crate::edit::TextEdit;
+use crate::pane::{Clicked, Pane, PaneHit};
 use crate::panels::{Panel, PanelEvent, Request, Tag};
 use crate::scene::{Align, Edited, Font, Rect, Rgba, Scene, Text};
 use crate::settings::{PageAction, SettingsPage};
@@ -372,6 +373,8 @@ enum Hit {
     /// Index into the filtered, sorted order.
     Row(usize),
     List,
+    /// The details pane under the list.
+    Pane(PaneHit),
 }
 
 pub struct View {
@@ -412,6 +415,8 @@ pub struct View {
     dialog: Option<AddDialog>,
     /// A panel over the list: details, labels, feeds.
     panel: Option<Panel>,
+    /// The details of the one selected torrent, under the list.
+    pane: Pane,
     /// What the panels have asked for; see [`View::take_requests`].
     outbox: Vec<Request>,
     /// A short notification: the text, whether it is good news, and how long it stays.
@@ -454,6 +459,7 @@ impl View {
             page: None,
             dialog: None,
             panel: None,
+            pane: Pane::default(),
             outbox: Vec::new(),
             toast: None,
             ticks: 0,
@@ -533,6 +539,10 @@ impl View {
         let mut changed = self.config != config;
         if let Some(p) = &mut self.page {
             changed |= p.set_config(config.clone());
+        }
+        if !self.pane.dragging() {
+            self.pane.open = config.interface.details_pane;
+            self.pane.height = config.interface.details_height as f32;
         }
         self.config = config;
         changed
@@ -640,6 +650,8 @@ impl View {
         } else if self.panel.is_none() && self.page.is_none() && self.search_focus {
             self.scroll = 0.0;
             self.rebuild_order();
+        } else if let Some(p) = self.page.as_mut().filter(|_| self.panel.is_none()) {
+            p.sync();
         }
     }
 
@@ -709,8 +721,14 @@ impl View {
 
     /// Put the caret in the search field, if the list is showing.
     pub fn focus_search(&mut self) -> bool {
-        let free = self.dialog.is_none() && self.panel.is_none() && self.page.is_none();
-        self.search_focus = free && self.search_rect().w > 0.0;
+        if self.dialog.is_some() || self.panel.is_some() {
+            return false;
+        }
+        // On the settings page it is the settings that are searched.
+        if let Some(p) = &mut self.page {
+            return p.focus_search();
+        }
+        self.search_focus = self.search_rect().w > 0.0;
         self.search_focus
     }
 
@@ -718,7 +736,28 @@ impl View {
     /// shell runs each request, in order, and answers with [`View::response`].
     /// Call this after every input event and every [`View::tick`].
     pub fn take_requests(&mut self) -> Vec<Request> {
+        self.follow_selection();
         std::mem::take(&mut self.outbox)
+    }
+
+    /// The torrent the details pane is about: the only one selected.
+    fn pane_torrent(&self) -> Option<&TorrentStatus> {
+        if self.selected.len() != 1 || self.page.is_some() {
+            return None;
+        }
+        self.selected.iter().next().and_then(|h| self.status(h))
+    }
+
+    /// Point the details pane at what is selected now.
+    fn follow_selection(&mut self) {
+        let hash = self.pane_torrent().map(|t| ferrite_engine::hex(&t.info_hash)).unwrap_or_default();
+        if self.pane.show(&hash) && !hash.is_empty() {
+            self.outbox.extend(self.pane.loads());
+            // The pane took room from the list: keep the selected row in sight.
+            if let Some(i) = self.anchor.and_then(|a| self.position_of(&a)).filter(|&i| self.selected.contains(&self.row_hash(i))) {
+                self.scroll_into_view(i);
+            }
+        }
     }
 
     /// The answer to a request from [`View::take_requests`].
@@ -729,6 +768,9 @@ impl View {
             }
         };
         match (tag, result) {
+            (Tag::Pane { what, hash }, result) => {
+                self.pane.response(what, &hash, result);
+            }
             (Tag::Done { toast, close }, Ok(_)) => {
                 if let Some(text) = toast {
                     self.toast(text, true);
@@ -737,6 +779,9 @@ impl View {
                     self.panel = None;
                 } else {
                     reload(self);
+                }
+                if self.panel.is_none() {
+                    self.outbox.extend(self.pane.loads());
                 }
             }
             (Tag::Found, Ok(found)) => self.panel = Some(Panel::found(&found)),
@@ -787,6 +832,9 @@ impl View {
         if self.ticks % 2 == 0 {
             if let Some(p) = self.panel.as_ref().filter(|p| p.torrent().is_some()) {
                 self.outbox.extend(p.loads());
+            } else if self.panel.is_none() && self.pane_rect().is_some() {
+                // So does the pane under the list.
+                self.outbox.extend(self.pane.loads());
             }
         }
         match &mut self.toast {
@@ -856,9 +904,22 @@ impl View {
     fn header(&self) -> Rect {
         Rect::new(SIDEBAR_W, TOOLBAR_H, (self.width - SIDEBAR_W).max(0.0), HEADER_H)
     }
-    fn list(&self) -> Rect {
+    /// The torrent rows and the details pane share this.
+    fn list_area(&self) -> Rect {
         let top = TOOLBAR_H + HEADER_H;
         Rect::new(SIDEBAR_W, top, (self.width - SIDEBAR_W).max(0.0), (self.height - top - STATUS_H).max(0.0))
+    }
+    fn list(&self) -> Rect {
+        let area = self.list_area();
+        let pane = self.pane_rect().map_or(0.0, |p| p.h);
+        Rect::new(area.x, area.y, area.w, area.h - pane)
+    }
+    /// Where the details pane is, when it shows.
+    fn pane_rect(&self) -> Option<Rect> {
+        self.pane_torrent()?;
+        let area = self.list_area();
+        let h = self.pane.shown_height(area.h);
+        (h > 0.0).then(|| Rect::new(area.x, area.bottom() - h, area.w, h))
     }
     fn status_bar(&self) -> Rect {
         Rect::new(0.0, self.height - STATUS_H, self.width, STATUS_H)
@@ -1027,6 +1088,9 @@ impl View {
         if self.header().contains(x, y) {
             return self.columns().iter().position(|&(cx, w)| w > 0.0 && x >= cx && x < cx + w).map_or(Hit::None, Hit::Header);
         }
+        if let Some(pane) = self.pane_rect().filter(|p| p.contains(x, y)) {
+            return Hit::Pane(self.pane.hit(pane, x, y));
+        }
         let list = self.list();
         if list.contains(x, y) {
             let i = ((y - list.y + self.scroll) / ROW_H) as usize;
@@ -1147,12 +1211,19 @@ impl View {
         }
         let before = self.mouse.map(|(x, y)| self.hit(x, y));
         self.mouse = Some((x, y));
+        if self.pane.dragging() {
+            let area = self.list_area();
+            let moved = self.pane.drag_to(y, area.bottom(), area.h);
+            self.clamp_scroll();
+            return moved;
+        }
         selecting || before != Some(self.hit(x, y))
     }
 
     pub fn mouse_leave(&mut self) -> bool {
         let had = self.mouse.take().is_some();
         self.pressed = Hit::None;
+        self.pane.release();
         had
     }
 
@@ -1245,6 +1316,12 @@ impl View {
                 self.selected.clear();
                 Action::Redraw
             }
+            Hit::Pane(PaneHit::Grip) => {
+                if let Some(pane) = self.pane_rect() {
+                    self.pane.grab(pane, y);
+                }
+                Action::Redraw
+            }
             _ => Action::Redraw,
         }
     }
@@ -1267,6 +1344,9 @@ impl View {
             return self.page_action(action);
         }
         let pressed = std::mem::replace(&mut self.pressed, Hit::None);
+        if self.pane.release() {
+            return Action::Set { key: "interface.details_height", value: (self.pane.height as u32).to_string() };
+        }
         if pressed != self.hit(x, y) {
             return Action::Redraw;
         }
@@ -1297,6 +1377,14 @@ impl View {
                 }
             },
             Hit::Update => Action::Update,
+            Hit::Pane(hit) => match self.pane.click(hit, &mut self.outbox) {
+                Clicked::Open(open) => {
+                    self.clamp_scroll();
+                    Action::Set { key: "interface.details_pane", value: open.to_string() }
+                }
+                Clicked::Redraw => Action::Redraw,
+                Clicked::Nothing => Action::None,
+            },
             Hit::AltLimits => {
                 Action::Set { key: "speed.use_alt_limits", value: (!self.config.speed.use_alt_limits).to_string() }
             }
@@ -1341,6 +1429,9 @@ impl View {
             let before = self.side_scroll;
             self.side_scroll = (self.side_scroll + lines * 34.0).clamp(0.0, self.side_max_scroll());
             return before != self.side_scroll;
+        }
+        if let Some(pane) = self.pane_rect().filter(|p| self.mouse.is_some_and(|(x, y)| p.contains(x, y))) {
+            return self.pane.wheel(pane, lines);
         }
         let before = self.scroll;
         self.scroll += lines * ROW_H;
@@ -1485,6 +1576,13 @@ impl View {
         // Nothing underneath a dialog reacts to the pointer.
         let hover = self.mouse.filter(|_| self.dialog.is_none() && self.panel.is_none()).map_or(Hit::None, |(x, y)| self.hit(x, y));
         self.paint_rows(&mut s, hover);
+        if let (Some(pane), Some(t)) = (self.pane_rect(), self.pane_torrent()) {
+            let over = match hover {
+                Hit::Pane(hit) => Some(hit),
+                _ => None,
+            };
+            self.pane.paint(&mut s, th, pane, t, self.label(&t.info_hash), over, self.state_color(t));
+        }
         self.paint_header(&mut s, hover);
         self.paint_sidebar(&mut s, hover);
         self.paint_toolbar(&mut s, hover);
@@ -1972,6 +2070,63 @@ mod tests {
         v.open_details();
         v.response(Tag::Torrent, Err("no torrent with hash".into()));
         assert!(!v.panel_open());
+    }
+
+    #[test]
+    fn the_details_pane_follows_the_selection() {
+        use crate::pane::Load;
+        use serde_json::json;
+        let mut v = view();
+        v.resize(1200.0, 700.0);
+        let full = v.list().h;
+        assert!(v.pane_rect().is_none());
+        click(&mut v, 400.0, 100.0, Modifiers::default());
+        let pane = v.pane_rect().expect("one torrent is selected");
+        assert_eq!(v.list().h, full - pane.h);
+        // The General tab needs nothing from the control API.
+        assert!(v.take_requests().is_empty());
+        assert!(v.scene().texts.iter().any(|t| t.text == "Download speed"));
+
+        // The Files tab asks for the files, and keeps asking.
+        let files_tab = (pane.x + 8.0 + 78.0 + 84.0 + 66.0 + 30.0, pane.y + 17.0);
+        assert_eq!(click(&mut v, files_tab.0, files_tab.1, Modifiers::default()), Action::Redraw);
+        let asked = v.take_requests();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].method, "torrents.files");
+        v.response(asked[0].tag.clone(), Ok(json!([
+            { "index": 0, "path": "a/one.mkv", "size_bytes": 100, "completed_bytes": 50, "download": true },
+            { "index": 1, "path": "a/two.nfo", "size_bytes": 10, "completed_bytes": 0, "download": false },
+        ])));
+        let texts: Vec<String> = v.scene().texts.iter().map(|t| t.text.clone()).collect();
+        assert!(texts.contains(&"one.mkv".to_string()) && texts.contains(&"50.0%".to_string()), "{texts:?}");
+        v.tick();
+        v.tick();
+        assert_eq!(v.take_requests().len(), 1);
+
+        // Unticking the first file leaves both out.
+        let pane = v.pane_rect().unwrap();
+        click(&mut v, pane.x + 24.0, pane.y + 34.0 + 28.0 + 14.0, Modifiers::default());
+        let asked = v.take_requests();
+        assert_eq!(asked[0].method, "torrents.select_files");
+        assert_eq!(asked[0].params["skip"], json!([0, 1]));
+
+        // An answer about another torrent is not shown.
+        v.response(Tag::Pane { what: Load::Files, hash: "ff".repeat(20) }, Ok(json!([])));
+        assert!(v.scene().texts.iter().any(|t| t.text == "one.mkv"));
+
+        // Dragging the top edge changes the height, and it is remembered.
+        v.mouse_down(600.0, pane.y + 1.0, MouseButton::Left, Modifiers::default(), false);
+        v.mouse_move(600.0, pane.y - 59.0);
+        assert_eq!(v.mouse_up(600.0, pane.y - 59.0), Action::Set { key: "interface.details_height", value: (pane.h + 60.0).to_string() });
+        assert_eq!(v.pane_rect().unwrap().h, pane.h + 60.0);
+
+        // Folding leaves the tab strip; a second selected torrent hides it all.
+        let pane = v.pane_rect().unwrap();
+        assert_eq!(click(&mut v, pane.right() - 24.0, pane.y + 17.0, Modifiers::default()), Action::Set { key: "interface.details_pane", value: "false".into() });
+        assert_eq!(v.pane_rect().unwrap().h, crate::pane::HEAD_H);
+        click(&mut v, 400.0, 138.0, Modifiers { ctrl: true, ..Modifiers::default() });
+        assert!(v.pane_rect().is_none());
+        assert_eq!(v.list().h, full);
     }
 
     #[test]

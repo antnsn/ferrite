@@ -26,6 +26,8 @@ pub enum Tag {
     Done { toast: Option<String>, close: bool },
     /// The result of a cross-seed search.
     Found,
+    /// Something the details pane under the list shows, about this torrent.
+    Pane { what: crate::pane::Load, hash: String },
 }
 
 #[derive(Clone, PartialEq, Debug)]

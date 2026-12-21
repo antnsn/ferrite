@@ -957,11 +957,25 @@ async function showSettings() {
   const list = await act('settings.list');
   if (!list) return;
   const content = h('div', { class: 'settings' });
+  // What the search looks through: each setting's row, and each section's heading.
+  const rows = [], headings = {};
+  const none = h('div', { class: 'dim', hidden: true }, 'No setting\u2019s name or description contains what you searched for.');
+  const search = h('input', { class: 'field find', type: 'search', placeholder: 'Search settings', 'aria-label': 'Search settings', autocomplete: 'off',
+    oninput: () => {
+      const words = search.value.toLowerCase().split(/\s+/).filter(Boolean);
+      const shown = new Set();
+      for (const row of rows) {
+        row.el.hidden = !words.every((w) => row.hay.includes(w));
+        if (!row.el.hidden) shown.add(row.section);
+      }
+      for (const [name, el] of Object.entries(headings)) el.hidden = !shown.has(name);
+      none.hidden = shown.size > 0;
+    } });
   let section = null;
   for (const s of list) {
     const name = s.key.split('.')[0];
     if (!SECTION_TITLES[name]) continue; // desktop-only settings (tray, theme)
-    if (name !== section) { section = name; content.append(h('h3', {}, SECTION_TITLES[name])); }
+    if (name !== section) { section = name; headings[name] = h('h3', {}, SECTION_TITLES[name]); content.append(headings[name]); }
     let control;
     const commit = async (value, revert) => {
       try { await rpc('settings.set', { key: s.key, value }); s.value = String(value); }
@@ -981,13 +995,18 @@ async function showSettings() {
         min: s.min, max: s.max, step: s.type === 'number' ? '0.1' : null, disabled: s.user_only,
         onchange: (e) => commit(e.target.value, () => { e.target.value = s.value; }) });
     }
-    content.append(h('div', { class: 'set' },
+    const el = h('div', { class: 'set' },
       h('div', { class: 'what' }, s.label, s.needs_restart ? h('span', { class: 'badge' }, 'restart') : null,
         h('small', {}, s.help + (s.user_only ? ' Change it in config.toml.' : ''))),
-      control, s.unit ? h('span', { class: 'unit' }, s.unit) : null));
+      control, s.unit ? h('span', { class: 'unit' }, s.unit) : null);
+    rows.push({ el, section: name, hay: [s.label, s.help, s.key, SECTION_TITLES[name]].join(' ').toLowerCase() });
+    content.append(el);
   }
+  content.append(none);
   const where = state.status ? h('div', { class: 'caption' }, 'Config file: ' + state.status.config_file) : null;
-  dialog('Settings', [content, where], (close) => [h('button', { class: 'btn primary', type: 'button', onclick: close }, 'Done')], true);
+  dialog('Settings', [search, content, where], (close) => [h('button', { class: 'btn primary', type: 'button', onclick: close }, 'Done')], true);
+  // Not on a phone, where it would bring up the keyboard over the settings.
+  if (matchMedia('(min-width: 900px)').matches) search.focus();
 }
 
 // ---------- start ----------

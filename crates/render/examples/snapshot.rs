@@ -164,6 +164,45 @@ fn main() {
         println!("{}", path.display());
     }
 
+    // The details pane under the list, tab by tab.
+    const CLIENTS: [&str; 4] = ["qBittorrent 5.1.2", "Transmission 4.0.6", "libtorrent 2.0.11", "Ferrite 0.2.1"];
+    for (name, tab_x, theme) in [("trackers", 328.0, Theme::dark()), ("peers", 403.0, Theme::dark()), ("files", 466.0, Theme::light())] {
+        let mut view = View::new(theme);
+        view.resize(w, h);
+        view.set_data(sample(), Some(312), 13003);
+        label(&mut view);
+        view.mouse_down(400.0, 100.0, MouseButton::Left, Modifiers::default(), false);
+        view.mouse_up(400.0, 100.0);
+        view.take_requests();
+        view.mouse_down(tab_x, 507.0, MouseButton::Left, Modifiers::default(), false);
+        view.mouse_up(tab_x, 507.0);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        for request in view.take_requests() {
+            let answer = match request.method {
+                "torrents.get" => json!({ "trackers": [
+                    { "url": "https://tracker.example.org/…", "state": "working", "last_announce": now - 400, "next_announce": now + 1400, "error": null, "peers": 50, "seeders": 212, "leechers": 9 },
+                    { "url": "udp://open.example.net:6969/…", "state": "error", "last_announce": now - 90, "next_announce": now + 210, "error": "the tracker did not answer", "peers": 0, "seeders": null, "leechers": null },
+                    { "url": "https://backup.example.com/…", "state": "waiting", "last_announce": null, "next_announce": null, "error": null, "peers": 0, "seeders": null, "leechers": null },
+                ] }),
+                "torrents.peers" => json!((0..14u64).map(|i| json!({
+                    "address": format!("203.0.113.{}:{}", 7 + i * 13, 51413 + i), "client": CLIENTS[i as usize % 4],
+                    "progress": if i % 3 == 0 { 1.0 } else { 0.08 * i as f64 }, "download_rate": if i % 3 == 0 { (900 - i * 40) << 10 } else { 0 }, "upload_rate": if i % 4 == 1 { 120u64 << 10 } else { 0 },
+                    "downloaded_bytes": if i % 3 == 0 { (300 - i * 9) << 20 } else { 0 }, "uploaded_bytes": if i % 4 == 1 { 45u64 << 20 } else { 0 }, "outgoing": i % 2 == 0, "encrypted": i % 3 != 1,
+                })).collect::<Vec<_>>()),
+                _ => json!([
+                    { "index": 0, "path": "ubuntu-24.04/ubuntu-24.04.3-desktop-amd64.iso", "size_bytes": 5900u64 << 20, "completed_bytes": 3700u64 << 20, "download": true },
+                    { "index": 1, "path": "ubuntu-24.04/SHA256SUMS", "size_bytes": 1432, "completed_bytes": 1432, "download": true },
+                    { "index": 2, "path": "ubuntu-24.04/SHA256SUMS.gpg", "size_bytes": 833, "completed_bytes": 0, "download": false },
+                ]),
+            };
+            view.response(request.tag, Ok(answer));
+        }
+        view.mouse_move(700.0, 600.0);
+        let path = out.join(format!("ferrite-pane-{name}.png"));
+        canvas.snapshot(&view.scene(), scale, &path).expect("snapshot failed");
+        println!("{}", path.display());
+    }
+
     // The window at its smallest, with a search under way.
     {
         let mut view = View::new(Theme::dark());
@@ -219,6 +258,19 @@ fn main() {
     }
 
     // The settings page: one shot per section, alternating themes.
+    // A search in the settings.
+    {
+        let mut view = View::new(Theme::dark());
+        view.resize(w, h);
+        view.set_data(sample(), Some(312), 13003);
+        view.open_settings();
+        view.focus_search();
+        view.text_input("limit");
+        let path = out.join("ferrite-settings-search.png");
+        canvas.snapshot(&view.scene(), scale, &path).expect("snapshot failed");
+        println!("{}", path.display());
+    }
+
     for section in 0..10 {
         let theme = if section == 5 { Theme::light() } else { Theme::dark() };
         let mut view = View::new(theme);

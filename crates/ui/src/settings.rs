@@ -26,6 +26,7 @@ mod icon {
     pub const BACK: char = '\u{E72B}';
     pub const FOLDER: char = '\u{E8B7}';
     pub const COPY: char = '\u{E8C8}';
+    pub const SEARCH: char = '\u{E721}';
     pub const SECTIONS: [char; 10] = ['\u{E896}', '\u{E774}', '\u{E8AB}', '\u{EC4A}', '\u{E72D}', '\u{E790}', '\u{E99A}', '\u{E71B}', '\u{E8F1}', '\u{EB41}'];
 }
 
@@ -47,6 +48,7 @@ pub enum PageAction {
 enum Hit {
     None,
     Back,
+    Search,
     Section(usize),
     /// Index into `FIELDS`: the toggle, or the text box.
     Control(usize),
@@ -67,6 +69,11 @@ pub struct SettingsPage {
     section: usize,
     scroll: f32,
     edit: Option<Edit>,
+    /// Shows the settings that mention this, from every section.
+    search: TextEdit,
+    search_focus: bool,
+    /// What the list was last scrolled for.
+    searched: String,
     /// A rejected value: the field and why.
     error: Option<(usize, String)>,
     pressed: Hit,
@@ -110,6 +117,9 @@ impl SettingsPage {
             section: 0,
             scroll: 0.0,
             edit: None,
+            search: TextEdit::default(),
+            search_focus: false,
+            searched: String::new(),
             error: None,
             pressed: Hit::None,
             agent_command: String::new(),
@@ -132,16 +142,51 @@ impl SettingsPage {
 
     /// Whether typed characters should be routed here.
     pub fn editing(&self) -> bool {
-        self.edit.is_some()
+        self.edit.is_some() || self.search_focus
     }
 
+    /// What is searched for, in lower case; empty when nothing is.
+    fn query(&self) -> String {
+        self.search.text().trim().to_lowercase()
+    }
+
+    fn section_title(f: &Field) -> &'static str {
+        SECTIONS.iter().find(|(id, _)| *id == f.section()).map_or("", |s| s.1)
+    }
+
+    /// The settings that show: those of the section, or with a search
+    /// those from any section that mention every word of it.
     fn fields(&self) -> impl Iterator<Item = (usize, &'static Field)> + '_ {
         let id = SECTIONS[self.section].0;
-        FIELDS.iter().enumerate().filter(move |(_, f)| f.section() == id)
+        let query = self.query();
+        FIELDS.iter().enumerate().filter(move |(_, f)| {
+            if query.is_empty() {
+                return f.section() == id;
+            }
+            let hay = format!("{} {} {} {}", f.label, f.help, f.key, Self::section_title(f)).to_lowercase();
+            query.split_whitespace().all(|word| hay.contains(word))
+        })
     }
 
     fn is_agents(&self) -> bool {
-        SECTIONS[self.section].0 == "agents"
+        SECTIONS[self.section].0 == "agents" && self.query().is_empty()
+    }
+
+    /// Put the caret in the search field.
+    pub fn focus_search(&mut self) -> bool {
+        self.edit = None;
+        self.search_focus = true;
+        self.search.select_all();
+        true
+    }
+
+    /// The search may have changed: start its results from the top.
+    pub fn sync(&mut self) {
+        let query = self.query();
+        if query != self.searched {
+            self.searched = query;
+            self.scroll = 0.0;
+        }
     }
 
     // ---- layout ----------------------------------------------------------
@@ -241,8 +286,16 @@ impl SettingsPage {
         Rect::new(12.0, toolbar.y + 10.0, 92.0, toolbar.h - 20.0)
     }
 
+    fn search_rect(&self, toolbar: Rect) -> Rect {
+        let w = (toolbar.w - 250.0).min(280.0);
+        if w < 120.0 { Rect::default() } else { Rect::new(toolbar.right() - 12.0 - w, toolbar.y + 10.0, w, toolbar.h - 20.0) }
+    }
+
     fn hit(&self, toolbar: Rect, nav: Rect, area: Rect, x: f32, y: f32) -> Hit {
         if toolbar.contains(x, y) {
+            if self.search_rect(toolbar).contains(x, y) {
+                return Hit::Search;
+            }
             return if self.back_rect(toolbar).contains(x, y) { Hit::Back } else { Hit::None };
         }
         if nav.contains(x, y) {
@@ -302,6 +355,10 @@ impl SettingsPage {
         let hit = self.hit(toolbar, nav, area, x, y);
         self.pressed = hit;
         self.error = None;
+        self.search_focus = hit == Hit::Search;
+        if self.search_focus {
+            self.search.press(x, false);
+        }
         // Clicking a text box starts editing it; clicking anywhere else
         // finishes the edit in progress.
         if let Hit::Control(i) = hit {
@@ -336,6 +393,9 @@ impl SettingsPage {
         match pressed {
             Hit::Back => PageAction::Close,
             Hit::Section(i) => {
+                // Leaving the search for a section.
+                self.search.set("");
+                self.searched.clear();
                 self.section = i;
                 self.scroll = 0.0;
                 PageAction::Redraw
@@ -371,7 +431,18 @@ impl SettingsPage {
                 self.edit = None;
                 PageAction::Redraw
             }
+            // Escape first leaves a search, then the page.
+            (Key::Escape, None) if self.search_focus || !self.search.text().is_empty() => {
+                self.search.set("");
+                self.search_focus = false;
+                self.sync();
+                PageAction::Redraw
+            }
             (Key::Escape, None) => PageAction::Close,
+            (Key::Enter | Key::Tab, None) if self.search_focus => {
+                self.search_focus = false;
+                PageAction::Redraw
+            }
             (Key::Enter, Some(_)) => match self.commit() {
                 PageAction::None => PageAction::Redraw,
                 done => done,
@@ -387,16 +458,29 @@ impl SettingsPage {
 
     /// The text being edited, for the keys and the pointer that edit it.
     pub fn edit_mut(&mut self) -> Option<&mut TextEdit> {
-        self.edit.as_mut().map(|e| &mut e.text)
+        match &mut self.edit {
+            Some(e) => Some(&mut e.text),
+            None => self.search_focus.then_some(&mut self.search),
+        }
     }
 
     pub fn edit(&self) -> Option<&TextEdit> {
-        self.edit.as_ref().map(|e| &e.text)
+        match &self.edit {
+            Some(e) => Some(&e.text),
+            None => self.search_focus.then_some(&self.search),
+        }
     }
 
     /// Typed or pasted text for the field being edited.
     pub fn text_input(&mut self, text: &str) -> bool {
-        let Some(edit) = &mut self.edit else { return false };
+        let Some(edit) = &mut self.edit else {
+            if !self.search_focus {
+                return false;
+            }
+            let changed = self.search.insert(text, 100);
+            self.sync();
+            return changed;
+        };
         let kind = FIELDS[edit.field].kind;
         // Only what the kind of value can hold, and one separator at most.
         let mut separated = match kind {
@@ -432,7 +516,7 @@ impl SettingsPage {
         s.text("SETTINGS", Rect::new(nav.x + 20.0, nav.y + 12.0, nav.w - 40.0, 20.0), 11.0, th.text_dim, Font::Semibold, Align::Left);
         for (i, (_, title)) in SECTIONS.iter().enumerate() {
             let r = self.nav_rect(nav, i);
-            let active = self.section == i;
+            let active = self.section == i && self.query().is_empty();
             if active {
                 s.fill(r, th.selection, 7.0);
             } else if hover == Hit::Section(i) {
@@ -452,7 +536,25 @@ impl SettingsPage {
         s.fill(back, th.hover.alpha(th.hover.3.saturating_mul(a)), 8.0);
         s.text(icon::BACK, Rect::new(back.x + 10.0, back.y, 20.0, back.h), 13.0, th.text, Font::Icon, Align::Center);
         s.text("Back", Rect::new(back.x + 36.0, back.y, back.w - 44.0, back.h), TEXT, th.text, Font::Regular, Align::Left);
-        s.text("Settings", Rect::new(back.right() + 18.0, toolbar.y, 300.0, toolbar.h), 15.0, th.text, Font::Semibold, Align::Left);
+        let field = self.search_rect(toolbar);
+        s.text("Settings", Rect::new(back.right() + 18.0, toolbar.y, (field.x - back.right() - 30.0).clamp(0.0, 300.0), toolbar.h), 15.0, th.text, Font::Semibold, Align::Left);
+        if field.w > 0.0 {
+            let border = if self.search_focus {
+                th.accent
+            } else if hover == Hit::Search {
+                th.text_dim
+            } else {
+                th.hairline.alpha(th.hairline.3.saturating_mul(3))
+            };
+            s.stroke(field, th.track.alpha(th.track.3 / 2), 8.0, if self.search_focus { 1.5 } else { 1.0 }, border);
+            s.text(icon::SEARCH, Rect::new(field.x + 8.0, field.y, 20.0, field.h), 12.0, th.text_dim, Font::Icon, Align::Center);
+            let inner = Rect::new(field.x + 32.0, field.y, field.w - 42.0, field.h);
+            match (self.search_focus, self.search.text().is_empty()) {
+                (true, _) => s.edit(self.search.text(), inner, None, TEXT, th.text, Align::Left, self.search.caret(th.text, th.selection())),
+                (false, true) => s.text("Search settings", inner, TEXT, th.text_dim, Font::Regular, Align::Left),
+                (false, false) => s.text(self.search.text(), inner, TEXT, th.text, Font::Regular, Align::Left),
+            }
+        }
     }
 
     fn button(&self, s: &mut Scene, th: &Theme, r: Rect, glyph: char, label: &str, hot: bool, clip: Rect) {
@@ -472,9 +574,19 @@ impl SettingsPage {
                 s.texts.push(Text { text, rect, clip: Some(area), size, color, font, align, caret: None });
             }
         };
+        let query = self.query();
+        let found = self.fields().next().is_some();
+        let title = match (query.is_empty(), found) {
+            (true, _) => SECTIONS[self.section].1.to_string(),
+            (false, true) => format!("Settings that mention \u{201C}{}\u{201D}", self.search.text().trim()),
+            (false, false) => "Nothing found".to_string(),
+        };
+        if !found {
+            clipped(s, "No setting's name or description contains what you searched for.".into(), Rect::new(c.x, c.y + TITLE_H - self.scroll, c.w, 20.0), TEXT, th.text_dim, Font::Regular, Align::Left);
+        }
         clipped(
             s,
-            SECTIONS[self.section].1.to_string(),
+            title,
             Rect::new(c.x, c.y + 16.0 - self.scroll, c.w, 36.0),
             20.0,
             th.text,
@@ -495,12 +607,19 @@ impl SettingsPage {
 
             let label_w = (f.label.len() as f32 * 7.4 + 8.0).min(text_w);
             clipped(s, f.label.to_string(), Rect::new(r.x, r.y + 13.0, label_w, 20.0), TEXT, th.text, Font::Regular, Align::Left);
+            let mut after = r.x + label_w + 4.0;
             if f.restart {
-                let badge = Rect::new(r.x + label_w + 4.0, r.y + 14.0, 66.0, 18.0);
+                let badge = Rect::new(after, r.y + 14.0, 66.0, 18.0);
                 if badge.right() < control.x - 8.0 {
                     s.fill(badge, th.amber.alpha(36), 9.0);
                     clipped(s, "Restart".into(), badge, 11.0, th.amber, Font::Semibold, Align::Center);
+                    after = badge.right() + 8.0;
                 }
+            }
+            // A search finds settings from anywhere: say where each one lives.
+            if !query.is_empty() {
+                let place = Rect::new(after + 4.0, r.y + 13.0, (control.x - after - 16.0).max(0.0), 20.0);
+                clipped(s, Self::section_title(f).to_string(), place, TEXT_SMALL, th.text_dim, Font::Regular, Align::Left);
             }
             let (help, wrong) = self.row_help(i, f);
             let help_color = if wrong { th.red } else { th.text_dim };
@@ -621,6 +740,46 @@ mod tests {
     fn control(p: &SettingsPage, key: &str) -> Rect {
         let (row, (_, f)) = p.fields().enumerate().find(|(_, (_, f))| f.key == key).unwrap();
         p.control_rect(p.row_rect(AREA, row), f)
+    }
+
+    #[test]
+    fn a_search_finds_settings_in_every_section() {
+        let mut p = SettingsPage::new(Config::default());
+        assert!(!p.editing());
+        assert_eq!(click(&mut p, |p| p.search_rect(TOOLBAR)), PageAction::Redraw);
+        assert!(p.editing());
+        assert!(p.text_input("Limit"));
+        let sections: std::collections::HashSet<&str> = p.fields().map(|(_, f)| f.section()).collect();
+        assert!(sections.len() > 1, "{sections:?}");
+        assert!(p.fields().all(|(_, f)| format!("{} {} {}", f.label, f.help, f.key).to_lowercase().contains("limit")));
+
+        // Every word has to be there, and what is found can be changed in place.
+        p.text_input(" alternative");
+        assert!(p.fields().any(|(_, f)| f.key == "speed.use_alt_limits"));
+        assert!(p.fields().all(|(_, f)| f.section() == "speed"));
+        assert_eq!(
+            click(&mut p, |p| control(p, "speed.use_alt_limits")),
+            PageAction::Set { key: "speed.use_alt_limits", value: "true".into() }
+        );
+        assert!(!p.editing());
+
+        // Nothing found is said, not shown as an empty page.
+        p.focus_search();
+        p.text_input("zzzz");
+        assert_eq!(p.fields().count(), 0);
+        let mut s = Scene::new(Rgba::TRANSPARENT);
+        p.paint(&mut s, &Theme::dark(), TOOLBAR, NAV, AREA, None);
+        assert!(s.texts.iter().any(|t| t.text == "Nothing found"));
+
+        // Escape leaves the search before it leaves the page; so does picking a section.
+        assert_eq!(p.key(Key::Escape), PageAction::Redraw);
+        assert!(!p.editing());
+        assert!(p.fields().all(|(_, f)| f.section() == "downloads"));
+        assert_eq!(p.key(Key::Escape), PageAction::Close);
+        p.focus_search();
+        p.text_input("port");
+        click(&mut p, |p| p.nav_rect(NAV, 3));
+        assert!(p.fields().all(|(_, f)| f.section() == "speed"));
     }
 
     #[test]

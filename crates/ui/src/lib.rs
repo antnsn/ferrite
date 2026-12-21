@@ -4,6 +4,7 @@
 
 pub mod dialog;
 pub mod edit;
+pub mod pane;
 pub mod panels;
 pub mod scene;
 pub mod settings;
