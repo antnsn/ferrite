@@ -211,6 +211,46 @@ changes:
 - **Files dropped on the window** and **file/URL associations** go through
   the add flow.
 - **Window icon** from `ferrite.svg`.
+- **Default app** (`default_app`): while on, register the app with the
+  system as the one that opens `.torrent` files and `magnet:` links; while
+  off, take the registration away, leaving another client's alone. If the
+  system only lets the user change the default (Windows, once another client
+  was chosen), register and show them the system's page for it.
+
+### Updates
+
+`ferrite_api::update` does everything that is the same everywhere: it looks
+at the latest release (after 20 seconds, then every six hours, unless
+`interface.updates` is `off`), reads `update.json` only if its signature
+holds against the key compiled in (`crates/api/src/update.pub`), ignores a
+version that is not newer, and checks the download against the signed
+SHA-256. A shell supplies the rest:
+
+```rust
+let target = update::Target {
+    asset: "Ferrite-Setup-x86_64.exe",      // this platform's release file
+    dir: paths.state_dir.join("update"),    // where the download is kept
+    apply: can_replace_itself.then(|| Box::new(install) as update::Apply),
+};
+let updater = Updater::start(rt.handle(), move || ctrl.config().interface.updates, target);
+```
+
+- `apply` gets the path of the verified download and installs it, on a
+  blocking thread, while the app keeps running; the new version runs from
+  the next start. Leave it `None` for a copy that cannot replace itself (a
+  portable folder, a read-only volume): it is then only told about the
+  version.
+- On the refresh tick, turn `updater.state()` into the notice in the status
+  bar with `view.set_update(Some((text, clickable)))`, and show
+  `updater.take_error()` as a toast.
+- `Action::Update` is a click on the notice: `updater.install()` when a
+  version is `Available` and `can_install()`, the releases page when it
+  cannot, and a restart of the app when the state is `Ready`.
+
+On Windows `apply` runs the downloaded setup program with `--update`, which
+moves the running programs aside (`*.exe.old`) and writes the new ones; the
+app deletes the leftovers at its next start. Only a copy in the folder the
+setup program installs to updates itself.
 
 ### Shutdown
 

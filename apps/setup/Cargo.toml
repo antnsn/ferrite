@@ -1,0 +1,29 @@
+[package]
+name = "ferrite-setup"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+build = "build.rs"
+
+# The Windows setup program. It carries the three programs inside itself:
+# build them first, then build this with FERRITE_SETUP_PAYLOAD naming the
+# folder they are in. Without it the setup program builds, but is empty.
+
+[target.'cfg(windows)'.dependencies]
+miniz_oxide = "0.8"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_UI_Controls",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+embed-manifest = "1"
+miniz_oxide = "0.8"
+
+[dev-dependencies]
+tempfile = "3"

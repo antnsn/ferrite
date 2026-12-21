@@ -10,10 +10,11 @@ use std::mem::{size_of, zeroed};
 use std::num::NonZeroIsize;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
+use ferrite_api::update::{self, Updater};
 use ferrite_api::{Controller, server};
 use ferrite_config::{Config, Paths};
 use ferrite_engine::{AddOptions, InfoHash, Magnet, Metainfo, QueueMove, Session};
@@ -39,6 +40,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+use crate::install;
 use crate::native::{self, w};
 
 const ID_RESUME: usize = 110;
@@ -62,6 +64,10 @@ const WM_TRAY: u32 = WM_APP + 1;
 const WM_ANSWERS: u32 = WM_APP + 2;
 /// Registered message a second instance broadcasts to surface this one.
 static SHOW_MESSAGE: AtomicU32 = AtomicU32::new(0);
+/// Set when the window closes in order to start the updated program.
+static RESTART: AtomicBool = AtomicBool::new(false);
+/// The release file an installed copy updates itself from.
+const SETUP_ASSET: &str = "Ferrite-Setup-x86_64.exe";
 const REFRESH_TIMER: usize = 1;
 const REFRESH_MS: u32 = 500;
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -104,6 +110,10 @@ struct App {
     canvas: Canvas,
     scale: f32,
     tracking_mouse: bool,
+    updater: Arc<Updater>,
+    /// Whether Ferrite was last registered as the default app; `None`
+    /// until the configuration has been applied once.
+    default_app: Option<bool>,
 }
 
 thread_local! {
@@ -174,6 +184,14 @@ fn sync_config(hwnd: HWND) {
     let Some(config) = config else { return };
     apply_theme(hwnd);
     native::set_start_on_login(config.interface.start_on_login);
+    let want = config.interface.default_app;
+    let before = with_app(|app| app.default_app.replace(want)).flatten();
+    install::set_default_app(want);
+    // Just switched on, but another client holds the user's earlier choice:
+    // Windows lets only the user change that, so show them where.
+    if want && before == Some(false) && !install::is_default_app() {
+        install::open_default_apps_settings();
+    }
     update_tray(hwnd);
     invalidate(hwnd);
 }
@@ -318,6 +336,52 @@ fn open_config_file(hwnd: HWND) {
     }
 }
 
+/// The update notice was clicked: what that means depends on how far the
+/// update has come.
+fn update_clicked(hwnd: HWND) {
+    let Some(updater) = with_app(|app| app.updater.clone()) else { return };
+    match updater.state() {
+        update::State::Available { .. } if updater.can_install() => {
+            updater.install();
+            refresh(hwnd);
+        }
+        // A portable copy does not replace itself: show where the new one is.
+        update::State::Available { .. } => unsafe {
+            let page = format!("{}/latest", update::RELEASES);
+            ShellExecuteW(hwnd, w("open").as_ptr(), w(&page).as_ptr(), null(), null(), SW_SHOWNORMAL);
+        },
+        update::State::Ready { .. } => {
+            RESTART.store(true, Ordering::Relaxed);
+            unsafe { DestroyWindow(hwnd) };
+        }
+        _ => {}
+    }
+}
+
+/// `ferrite.exe --uninstall`, as started from Windows' list of installed apps.
+fn uninstall(paths: &Paths) {
+    if !install::is_installed() {
+        message_box(null_mut(), "This copy of Ferrite was not installed by the setup program. Delete its folder to remove it.", MB_ICONINFORMATION);
+        return;
+    }
+    let tag = native::instance_tag(&paths.state_dir);
+    let running = unsafe {
+        CreateMutexW(null(), 0, w(&format!("Local\\Ferrite-{tag}")).as_ptr());
+        GetLastError() == ERROR_ALREADY_EXISTS
+    };
+    if running {
+        message_box(null_mut(), "Ferrite is running. Exit it first (right-click its icon in the notification area), then uninstall again.", MB_ICONWARNING);
+        return;
+    }
+    let question = "Remove Ferrite from this computer?\n\nYour settings, your torrents and everything you have downloaded stay where they are.";
+    if message_box(null_mut(), question, MB_ICONQUESTION | MB_OKCANCEL) != IDOK {
+        return;
+    }
+    install::uninstall();
+    message_box(null_mut(), "Ferrite has been removed.", MB_ICONINFORMATION);
+    install::remove_program_folder();
+}
+
 pub fn run() {
     let rt = match ferrite_engine::runtime() {
         Ok(rt) => rt,
@@ -328,7 +392,12 @@ pub fn run() {
     };
     let paths = Paths::detect();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--uninstall") {
+        return uninstall(&paths);
+    }
     let start_hidden = args.iter().any(|a| a == "--minimized");
+    // The setup program passes this when the user ticked its box.
+    let make_default = args.iter().any(|a| a == "--default-app");
     let sources: Vec<String> = args.into_iter().filter(|a| !a.starts_with("--")).collect();
 
     // One instance per profile: a second launch hands its torrents to the
@@ -336,10 +405,8 @@ pub fn run() {
     let tag = native::instance_tag(&paths.state_dir);
     let show_message = unsafe { RegisterWindowMessageW(w(&format!("FerriteShow-{tag}")).as_ptr()) };
     SHOW_MESSAGE.store(show_message, Ordering::Relaxed);
-    let already_running = unsafe {
-        CreateMutexW(null(), 0, w(&format!("Local\\Ferrite-{tag}")).as_ptr());
-        GetLastError() == ERROR_ALREADY_EXISTS
-    };
+    let instance = unsafe { CreateMutexW(null(), 0, w(&format!("Local\\Ferrite-{tag}")).as_ptr()) };
+    let already_running = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
     if already_running {
         let errors: Vec<String> =
             sources.iter().filter_map(|s| server::forward_add(&paths.state_dir, s).err()).collect();
@@ -369,6 +436,16 @@ pub fn run() {
     let interface = config.interface.clone();
     let ctrl = Arc::new(Controller::new(session, config, paths.config_file.clone()));
     ctrl.start_background();
+    if make_default {
+        let _ = ctrl.set("interface.default_app", "true");
+    }
+    install::remove_leftovers();
+    let updater = {
+        let ctrl = ctrl.clone();
+        let apply: Option<update::Apply> = install::is_installed().then(|| Box::new(install::run_setup) as update::Apply);
+        let target = update::Target { asset: SETUP_ASSET, dir: paths.state_dir.join("update"), apply };
+        Updater::start(rt.handle(), move || ctrl.config().interface.updates, target)
+    };
     let control_error = agents
         .enabled
         .then(|| server::start(ctrl.clone(), rt.handle(), &paths.state_dir, agents.port).err())
@@ -467,6 +544,9 @@ pub fn run() {
                 canvas,
                 scale,
                 tracking_mouse: false,
+                updater,
+                // Asked for by the setup program: treat it as just switched on.
+                default_app: make_default.then_some(false),
             });
         });
         sync_config(hwnd);
@@ -507,6 +587,13 @@ pub fn run() {
             app.ctrl.session.shutdown();
         }
     }
+    if RESTART.load(Ordering::Relaxed) {
+        // Let go of the instance before the new program looks for it.
+        unsafe { CloseHandle(instance) };
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe).spawn();
+        }
+    }
     // Give trackers a moment to hear "stopped" and resume data to flush.
     rt.shutdown_timeout(Duration::from_secs(2));
 }
@@ -522,7 +609,18 @@ fn refresh(hwnd: HWND) {
             .collect();
         let categories = app.ctrl.categories().into_keys().collect();
         let relabelled = app.view.set_labels(labels, categories, app.ctrl.tags());
-        app.view.set_data(torrents, app.ctrl.session.dht_nodes(), app.ctrl.session.listen_port()) || relabelled
+        if let Some(error) = app.updater.take_error() {
+            app.view.toast(error, false);
+        }
+        let notice = match app.updater.state() {
+            update::State::Idle => None,
+            update::State::Available { version } if app.updater.can_install() => Some((format!("Update to {version}"), true)),
+            update::State::Available { version } => Some((format!("Ferrite {version} is out"), true)),
+            update::State::Working { version } => Some((format!("Updating to {version}…"), false)),
+            update::State::Ready { .. } => Some(("Restart to finish updating".to_string(), true)),
+        };
+        let noticed = app.view.set_update(notice);
+        app.view.set_data(torrents, app.ctrl.session.dht_nodes(), app.ctrl.session.listen_port()) || relabelled || noticed
     });
     if changed == Some(true) {
         invalidate(hwnd);
@@ -978,6 +1076,7 @@ fn perform(hwnd: HWND, action: Option<Action>) {
             native::set_clipboard_text(hwnd, &text);
         }
         Some(Action::OpenConfigFile) => open_config_file(hwnd),
+        Some(Action::Update) => update_clicked(hwnd),
         Some(Action::DialogBrowse) => {
             if let Some(dir) = native::pick_folder(hwnd, "Save to") {
                 with_app(|app| {

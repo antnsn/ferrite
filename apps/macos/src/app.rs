@@ -1092,6 +1092,8 @@ fn perform(action: Option<Action>) {
                 native::open_in_editor(&path);
             }
         }
+        // The update notice is not shown on macOS yet.
+        Some(Action::Update) => {}
         Some(Action::DialogBrowse) => {
             if let Some(dir) = native::pick_folder("Save to") {
                 with_app(|app| {

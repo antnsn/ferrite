@@ -16,6 +16,14 @@ Windows, macOS and Linux downloads are on the
 there is a container image, see [Docker](#docker). More at
 <https://ferrite.antnsn.dev>.
 
+On Windows, `Ferrite-Setup-x86_64.exe` installs Ferrite for the current user
+(no administrator rights), adds it to the Start menu, and can make it the app
+that opens torrent files and magnet links. An installed Ferrite keeps itself
+up to date: it downloads a new release, checks its signature, and switches to
+it at the next start. Settings, Interface, Updates changes that to "notify"
+or "off". The zip is a portable copy that only tells you when a new version
+is out.
+
 ## What is in the box
 
 | Program | What it is |

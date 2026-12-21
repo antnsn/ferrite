@@ -7,6 +7,11 @@ name: Release
 # Run by hand (workflow_dispatch) it builds, signs and notarizes the same
 # way and keeps the files as artifacts, but publishes nothing: a way to
 # try the signing secrets before a release depends on them.
+#
+# Installed copies update themselves from a release. They trust update.json
+# (the version and the SHA-256 of every download) only with update.json.sig,
+# an Ed25519 signature made here with the secret UPDATE_SIGNING_KEY. Its
+# public half is crates/api/src/update.pub, compiled into the programs.
 on:
   push:
     tags: ["v*"]
@@ -62,7 +67,11 @@ jobs:
           mkdir -p dist/Ferrite
           cp target/release/ferrite.exe target/release/ferrite-daemon.exe target/release/ferrite-cli.exe dist/Ferrite/
           cp README.md LICENSE-MIT LICENSE-APACHE dist/Ferrite/
-          cd dist && 7z a -tzip Ferrite-windows-x86_64.zip Ferrite && rm -r Ferrite
+          cd dist && 7z a -tzip Ferrite-windows-x86_64.zip Ferrite && rm -r Ferrite && cd ..
+          # The setup program carries the three programs inside itself, so it
+          # is built once more now that they exist.
+          FERRITE_SETUP_PAYLOAD="$GITHUB_WORKSPACE/target/release" cargo build --release --locked -p ferrite-setup
+          cp target/release/ferrite-setup.exe dist/Ferrite-Setup-x86_64.exe
 
       - name: Linux
         if: runner.os == 'Linux'
@@ -164,18 +173,57 @@ jobs:
   publish:
     name: Publish
     needs: build
-    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            Cargo.toml
+            crates/api/src/update.pub
+          sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
       - name: Checksums
         run: cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
+
+      # What installed copies read to update themselves. A repository with a
+      # public key must sign: a release they would refuse must not go out.
+      - name: Update manifest
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          set -eu
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          files="$(jq -R -s 'split("\n") | map(select(length > 0) | split("  ") | {(.[1]): .[0]}) | add' dist/SHA256SUMS)"
+          jq -n -c --arg version "$version" --argjson files "$files" '{version: $version, files: $files}' > dist/update.json
+          cat dist/update.json
+          if [ ! -s crates/api/src/update.pub ]; then
+            if [ -n "$UPDATE_SIGNING_KEY" ]; then
+              echo "::error::UPDATE_SIGNING_KEY is set, but crates/api/src/update.pub is empty: the programs would trust no update"
+              exit 1
+            fi
+            rm dist/update.json
+            echo "This build has **no update key**: installed copies will not update themselves." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ -z "$UPDATE_SIGNING_KEY" ]; then
+            echo "::error::crates/api/src/update.pub is set, but the secret UPDATE_SIGNING_KEY is not"
+            exit 1
+          fi
+          key="$RUNNER_TEMP/update-key.pem"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$UPDATE_SIGNING_KEY" > "$key"
+          openssl pkeyutl -sign -rawin -inkey "$key" -in dist/update.json -out dist/update.json.sig
+          # The same check the programs make, with the key they carry.
+          openssl pkeyutl -verify -pubin -inkey crates/api/src/update.pub -rawin -in dist/update.json -sigfile dist/update.json.sig
+          echo "update.json is signed, and the signature matches the key in the programs." >> "$GITHUB_STEP_SUMMARY"
+
       - name: Create the release
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
