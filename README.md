@@ -24,6 +24,11 @@ it at the next start. Settings, Interface, Updates changes that to "notify"
 or "off". The zip is a portable copy that only tells you when a new version
 is out.
 
+The Windows downloads are not code signed yet, so Windows shows "Windows
+protected your PC" the first time you run the installer. Choose **More info**,
+then **Run anyway**. Signing is being arranged; until then you can compare the
+download with `SHA256SUMS` on the release page.
+
 On macOS `Ferrite.app` keeps itself up to date in the same way once it has
 been moved to Applications, and the same settings apply. Settings,
 Interface can also make it the app that opens torrent files and magnet
