@@ -4,7 +4,7 @@ members = ["crates/bencode", "crates/engine", "crates/config", "crates/api", "cr
     "apps/daemon", "apps/windows", "apps/setup", "apps/macos"]
 
 [workspace.package]
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 rust-version = "1.87"
 license = "MIT OR Apache-2.0"
