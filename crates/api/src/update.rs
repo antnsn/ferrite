@@ -342,6 +342,12 @@ mod tests {
         assert_eq!(key_from_pem("-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----"), None);
     }
 
+    /// A key file that does not parse would silently turn updates off.
+    #[test]
+    fn the_key_this_build_carries_is_readable() {
+        assert_eq!(public_key().is_some(), !PUBLIC_KEY_PEM.trim().is_empty());
+    }
+
     #[test]
     fn only_a_manifest_we_signed_is_read() {
         let (pair, public) = keypair();
