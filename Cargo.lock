@@ -391,7 +391,7 @@ dependencies = [
 
 [[package]]
 name = "ferrite-api"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "chrono",
  "ferrite-config",
@@ -406,11 +406,11 @@ dependencies = [
 
 [[package]]
 name = "ferrite-bencode"
-version = "0.2.1"
+version = "0.2.2"
 
 [[package]]
 name = "ferrite-cli"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "ferrite-api",
  "ferrite-config",
@@ -421,7 +421,7 @@ dependencies = [
 
 [[package]]
 name = "ferrite-config"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "ferrite-engine",
  "getrandom 0.2.17",
@@ -434,7 +434,7 @@ dependencies = [
 
 [[package]]
 name = "ferrite-daemon"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "ferrite-api",
  "ferrite-config",
@@ -444,7 +444,7 @@ dependencies = [
 
 [[package]]
 name = "ferrite-engine"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "fastrand",
  "ferrite-bencode",
@@ -460,7 +460,7 @@ dependencies = [
 
 [[package]]
 name = "ferrite-macos"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "dispatch2",
  "ferrite-api",
@@ -479,7 +479,7 @@ dependencies = [
 
 [[package]]
 name = "ferrite-render"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bytemuck",
  "ferrite-engine",
@@ -494,7 +494,7 @@ dependencies = [
 
 [[package]]
 name = "ferrite-setup"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "embed-manifest",
  "miniz_oxide 0.8.9",
@@ -504,7 +504,7 @@ dependencies = [
 
 [[package]]
 name = "ferrite-ui"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "ferrite-config",
  "ferrite-engine",
@@ -513,7 +513,7 @@ dependencies = [
 
 [[package]]
 name = "ferrite-windows"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "embed-manifest",
  "ferrite-api",
