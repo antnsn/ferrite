@@ -24,10 +24,13 @@ it at the next start. Settings, Interface, Updates changes that to "notify"
 or "off". The zip is a portable copy that only tells you when a new version
 is out.
 
-The Windows downloads are not code signed yet, so Windows shows "Windows
-protected your PC" the first time you run the installer. Choose **More info**,
-then **Run anyway**. Signing is being arranged; until then you can compare the
-download with `SHA256SUMS` on the release page.
+**Windows shows a warning.** The Windows downloads are not code signed yet.
+Windows warns about any program whose publisher it cannot identify, so the
+first time you run the installer it says "Windows protected your PC". Nothing
+is wrong with the file: choose **More info**, then **Run anyway**. A signing
+certificate is being arranged, and the warning goes away with it. Until then
+you can compare the download with `SHA256SUMS` on the release page. The
+macOS app is signed and notarized by Apple.
 
 On macOS `Ferrite.app` keeps itself up to date in the same way once it has
 been moved to Applications, and the same settings apply. Settings,
