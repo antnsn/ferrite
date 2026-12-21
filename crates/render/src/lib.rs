@@ -540,12 +540,12 @@ impl Canvas {
         let base_quads = (scene.quads.len() + base_edit.len()) as u32;
         self.scratch.clear();
         for q in scene.quads.iter().chain(&base_edit).chain(over_quads).chain(&over_edit) {
-            let r = &q.rect;
+            let rect = snap(&q.rect, scale);
             self.scratch.push(Instance {
-                rect: [r.x * scale, r.y * scale, r.w * scale, r.h * scale],
+                rect,
                 color: premultiplied(q.color),
                 border_color: premultiplied(q.border_color),
-                params: [q.radius * scale, q.border * scale, w, h],
+                params: [(q.radius * scale).min(rect[2] / 2.0).min(rect[3] / 2.0), q.border * scale, w, h],
             });
         }
         if self.scratch.len() > self.instance_capacity {
@@ -717,6 +717,29 @@ impl Canvas {
         encoder.set_depth(png::BitDepth::Eight);
         encoder.write_header().map_err(err)?.write_image_data(&pixels).map_err(err)
     }
+}
+
+/// A rectangle in physical pixels, with its edges on pixel boundaries.
+///
+/// At a scale such as 1.25 most logical coordinates land between pixels.
+/// Left alone, one edge of a shape comes out soft and the other crisp, and
+/// something centred in it, like the knob of a switch, looks off by a
+/// pixel. Rounding each edge keeps neighbours touching and insets equal.
+/// Hairlines keep their thickness instead: rounding both edges of a line
+/// 1.25 pixels thick would make it one pixel in some places and two in others.
+fn snap(r: &Rect, scale: f32) -> [f32; 4] {
+    let span = |from: f32, len: f32| {
+        let (a, size) = (from * scale, len * scale);
+        if size <= 0.0 {
+            (a, 0.0)
+        } else if size < 2.0 {
+            (a.round(), size.round().max(1.0))
+        } else {
+            (a.round(), ((a + size).round() - a.round()).max(1.0))
+        }
+    };
+    let ((x, w), (y, h)) = (span(r.x, r.w), span(r.y, r.h));
+    [x, y, w, h]
 }
 
 fn bounds(r: &Rect, scale: f32) -> TextBounds {
