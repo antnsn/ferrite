@@ -1131,10 +1131,12 @@ mod tests {
         }
 
         // And once ours, nobody takes it from under us.
-        let (_listener, udp) = bind_ports(0, true).unwrap();
-        let udp = udp.unwrap();
-        let ours = udp.local_addr().unwrap().port();
-        assert!(std::net::UdpSocket::bind(("127.0.0.1", ours)).is_err());
-        assert!(std::net::TcpListener::bind(("127.0.0.1", ours)).is_err());
+        // The two usually share a number, but the UDP side may have had to
+        // take its own: ask each for the port it really has.
+        let (listener, udp) = bind_ports(0, true).unwrap();
+        let udp_port = udp.as_ref().unwrap().local_addr().unwrap().port();
+        let tcp_port = listener.local_addr().unwrap().port();
+        assert!(std::net::UdpSocket::bind(("127.0.0.1", udp_port)).is_err());
+        assert!(std::net::TcpListener::bind(("127.0.0.1", tcp_port)).is_err());
     }
 }
