@@ -994,6 +994,14 @@ mod tests {
         let e = a.connect(silent.local_addr().unwrap()).await.err().unwrap();
         assert!(matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::ConnectionReset), "{e:?}");
         assert!(started.elapsed() < Duration::from_secs(20));
+        // The connection's own task takes it off the list a moment after the
+        // caller has been told.
+        for _ in 0..100 {
+            if a.connections() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         assert_eq!(a.connections(), 0);
 
         // An endpoint that takes no connections turns the request down,
