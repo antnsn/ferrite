@@ -172,6 +172,15 @@ claude mcp add ferrite -- ferrite-cli mcp
 claude mcp add ferrite -- docker exec -i ferrite ferrite-cli mcp
 ```
 
+Both also reach a Ferrite on another machine, through its web interface and
+with its web password, for example the container from your own computer:
+
+```sh
+export FERRITE_URL=http://nas:13005 FERRITE_PASSWORD=...
+ferrite-cli ctl status
+ferrite-cli mcp
+```
+
 Agents work behind guardrails: they cannot delete downloaded files unless you
 allow it (`agents.allow_delete_files`), and they cannot change the settings
 that would let them run programs or widen their own access.

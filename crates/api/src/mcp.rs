@@ -66,7 +66,7 @@ const TOOLS: [Tool; 22] = [
     Tool {
         name: "get_torrent",
         method: "torrents.get",
-        description: "Details of one torrent.",
+        description: "Details of one torrent, including how each of its trackers answered last (state, error, peers). Look here when a torrent finds no peers.",
         schema: || json!({ "type": "object", "properties": { "hash": { "type": "string" } }, "required": ["hash"] }),
         read_only: true,
         destructive: false,
@@ -377,16 +377,20 @@ fn handle(msg: &Value, call: &dyn Fn(&str, &Value) -> Result<Value, String>) -> 
 
 /// Serve MCP on stdin/stdout until the client closes the pipe.
 pub fn run_stdio(state_dir: &Path) -> std::io::Result<()> {
+    run_stdio_with(&|method, params| request(state_dir, method, params))
+}
+
+/// The same, with the caller choosing how a method reaches Ferrite.
+pub fn run_stdio_with(call: &dyn Fn(&str, &Value) -> Result<Value, String>) -> std::io::Result<()> {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
-    let call = |method: &str, params: &Value| request(state_dir, method, params);
     for line in stdin.lock().lines() {
         let line = line?;
         if line.trim().is_empty() {
             continue;
         }
         let reply = match serde_json::from_str::<Value>(&line) {
-            Ok(msg) => handle(&msg, &call),
+            Ok(msg) => handle(&msg, call),
             Err(e) => Some(json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": e.to_string() } })),
         };
         if let Some(reply) = reply {

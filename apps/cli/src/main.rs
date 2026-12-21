@@ -21,10 +21,24 @@ control the running Ferrite app (output is JSON):
                                                   ctl settings.set key=speed.download_limit value=2048
                                              (a single JSON object works too)
   ferrite-cli mcp                            Model Context Protocol server on stdio, for AI agents
-                                             (register with: claude mcp add ferrite -- ferrite-cli mcp)";
+                                             (register with: claude mcp add ferrite -- ferrite-cli mcp)
+
+control a Ferrite on another machine, through its web interface (ctl and mcp):
+  ferrite-cli --url <host:port or URL> ctl status
+                                             or set FERRITE_URL. The web password comes from
+                                             FERRITE_PASSWORD or --password-file <file>; without
+                                             either you are asked for it. A .torrent path given to
+                                             torrents.add is read here and sent over.";
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let target = match Target::take(&mut args) {
+        Ok(target) => target,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let result = match args.first().map(String::as_str) {
         None | Some("-h") | Some("--help") => {
             println!("{USAGE}");
@@ -33,9 +47,9 @@ fn main() -> ExitCode {
         Some("create") => create(&args[1..]),
         Some("probe") => probe(&args[1..]),
         Some("bench") => bench(&args[1..]),
-        Some("ctl") => ctl(&args[1..]),
+        Some("ctl") => ctl(&args[1..], &target),
         Some("upnp") => upnp(),
-        Some("mcp") => ferrite_api::mcp::run_stdio(&ferrite_config::Paths::detect().state_dir).map_err(|e| e.to_string()),
+        Some("mcp") => target.caller().and_then(|call| ferrite_api::mcp::run_stdio_with(&*call).map_err(|e| e.to_string())),
         Some(_) => download(&args),
     };
     match result {
@@ -47,8 +61,63 @@ fn main() -> ExitCode {
     }
 }
 
+/// Which Ferrite `ctl` and `mcp` talk to: the one on this machine, through
+/// its control port, or one elsewhere, through its web interface.
+struct Target {
+    url: Option<String>,
+    password_file: Option<PathBuf>,
+}
+
+type Caller = Box<dyn Fn(&str, &serde_json::Value) -> Result<serde_json::Value, String>>;
+
+impl Target {
+    /// Take `--url` and `--password-file` out of the arguments, wherever they are.
+    fn take(args: &mut Vec<String>) -> Result<Target, String> {
+        let mut take = |flag: &str| -> Result<Option<String>, String> {
+            let Some(i) = args.iter().position(|a| a == flag) else { return Ok(None) };
+            if i + 1 >= args.len() {
+                return Err(format!("{flag} needs a value"));
+            }
+            args.remove(i);
+            Ok(Some(args.remove(i)))
+        };
+        let url = take("--url")?.or_else(|| std::env::var("FERRITE_URL").ok()).filter(|u| !u.trim().is_empty());
+        Ok(Target { url, password_file: take("--password-file")?.map(PathBuf::from) })
+    }
+
+    fn caller(&self) -> Result<Caller, String> {
+        let Some(url) = &self.url else {
+            let state_dir = ferrite_config::Paths::detect().state_dir;
+            return Ok(Box::new(move |method, params| ferrite_api::server::request(&state_dir, method, params)));
+        };
+        let password = match (&self.password_file, std::env::var("FERRITE_PASSWORD")) {
+            (Some(file), _) => std::fs::read_to_string(file)
+                .map(|text| text.lines().next().unwrap_or("").to_string())
+                .map_err(|e| format!("cannot read {}: {e}", file.display()))?,
+            (None, Ok(password)) => password,
+            (None, Err(_)) => ask_password(url)?,
+        };
+        let remote = ferrite_api::remote::Remote::new(url, password)?;
+        Ok(Box::new(move |method, params| remote.request(method, params)))
+    }
+}
+
+/// Ask on the terminal. Not for `mcp`, whose stdin belongs to the client.
+fn ask_password(url: &str) -> Result<String, String> {
+    use std::io::{IsTerminal, Write};
+    const HOW: &str = "set FERRITE_PASSWORD or give --password-file <file>";
+    if !std::io::stdin().is_terminal() {
+        return Err(format!("the web password of {url} is needed: {HOW}"));
+    }
+    eprint!("Web password for {url} (shown as you type; {HOW} to avoid that): ");
+    std::io::stderr().flush().ok();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).map_err(|e| e.to_string())?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
 /// Call one remote-control method on the running app and print the result.
-fn ctl(args: &[String]) -> Result<(), String> {
+fn ctl(args: &[String], target: &Target) -> Result<(), String> {
     let method = args.first().ok_or(USAGE)?;
     // Parameters are either one JSON object or name=value pairs, which are
     // easier to type in shells that mangle quotes.
@@ -75,8 +144,7 @@ fn ctl(args: &[String]) -> Result<(), String> {
             object.into()
         }
     };
-    let state_dir = ferrite_config::Paths::detect().state_dir;
-    let result = ferrite_api::server::request(&state_dir, method, &params)?;
+    let result = target.caller()?(method, &params)?;
     println!("{}", serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
     Ok(())
 }

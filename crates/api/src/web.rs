@@ -256,8 +256,11 @@ async fn respond(web: &Arc<Web>, req: &Request) -> Response {
             };
             let method = body.get("method").and_then(Value::as_str).unwrap_or("").to_string();
             let params = body.get("params").cloned().unwrap_or(Value::Null);
+            // `ferrite-cli --url` asks for the agent guardrails; nobody can
+            // ask for more than the signed-in user has.
+            let access = if body.get("as").and_then(Value::as_str) == Some("agent") { Access::Agent } else { Access::User };
             let ctrl = web.ctrl.clone();
-            let result = tokio::task::spawn_blocking(move || crate::call_as(&ctrl, &method, &params, Access::User)).await;
+            let result = tokio::task::spawn_blocking(move || crate::call_as(&ctrl, &method, &params, access)).await;
             Response::json(
                 "200 OK",
                 match result {

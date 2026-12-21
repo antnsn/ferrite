@@ -48,6 +48,28 @@ The web interface posts the same `{"method", "params"}` object to
 from `POST /api/login` with `{"password": "…"}`. `GET /api/session` tells
 whether the cookie is still good; `POST /api/logout` ends the session.
 
+### From another machine
+
+The control port never leaves the machine. To control a Ferrite somewhere
+else, such as the daemon in a container, `ferrite-cli` goes through its web
+interface instead:
+
+```sh
+export FERRITE_URL=http://nas:13005        # or --url on each command
+export FERRITE_PASSWORD=…                  # or --password-file <file>
+ferrite-cli ctl status
+ferrite-cli ctl torrents.add source=./some.torrent
+claude mcp add ferrite -e FERRITE_URL=… -e FERRITE_PASSWORD=… -- ferrite-cli mcp
+```
+
+It signs in with the web password and posts to `/api/rpc` with
+`"as": "agent"`, so the guardrails below apply exactly as on the control
+port. A `.torrent` path given to `torrents.add` or `torrents.cross_seed` is
+read on the calling machine and sent over; every other path means a path on
+Ferrite's machine. The web interface must listen on more than loopback
+(`web.bind`), and it speaks plain HTTP: outside a network you trust, put it
+behind a VPN or a reverse proxy with HTTPS and give `--url https://…`.
+
 ### qBittorrent compatibility
 
 The web interface also answers the part of qBittorrent's Web API that
@@ -73,7 +95,7 @@ characters.
 | --- | --- | --- |
 | `status` | none | version, `listen_port`, `dht_nodes` (and how many of them are IPv6, `dht_nodes_v6`), `ipv6` (peers can connect over IPv6), `connections`, `port_forwarding`, total rates, `alt_limits`, `ip_filter` (`enabled`, `ranges`, `refused`, `error`), `config_file` |
 | `torrents.list` | `state`, `category`, `tag` (optional filters) | array of torrents, in queue order |
-| `torrents.get` | `hash` | one torrent |
+| `torrents.get` | `hash` | one torrent, with `trackers`: for each one `url` (without its path, which holds the passkey), `state` (`waiting`, `working`, `error`), `last_announce` and `next_announce` (Unix seconds), `error` (the tracker's own words when it refuses), and `peers`, `seeders`, `leechers` from its last answer |
 | `torrents.inspect` | `data_base64` (a `.torrent` file) | name, size, files, default save path; adds nothing |
 | `torrents.add` | `source` (magnet link, info-hash, or path to a `.torrent` on Ferrite's machine) **or** `data_base64`; optional `save_path`, `paused`, `category`, `tags`, `skip_check` (trust the data in `save_path` instead of hashing it; `.torrent` only), and with `data_base64` also `skip` (file indices) | the new torrent |
 | `torrents.files` | `hash` | array of `{index, path, size_bytes, download}` |

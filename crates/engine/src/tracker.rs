@@ -37,6 +37,23 @@ pub struct AnnounceResponse {
     pub leechers: Option<u32>,
 }
 
+/// How one tracker of a torrent is doing, for the user to read.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TrackerStatus {
+    pub url: String,
+    /// "waiting" before the first answer, then "working" or "error".
+    pub state: &'static str,
+    /// When an announce was last sent, and when the next one is due.
+    pub last_announce: Option<std::time::SystemTime>,
+    pub next_announce: Option<std::time::SystemTime>,
+    /// What went wrong the last time, in the tracker's own words if it gave any.
+    pub error: Option<String>,
+    /// Peers in the last answer, and the swarm as the tracker counts it.
+    pub peers: usize,
+    pub seeders: Option<u32>,
+    pub leechers: Option<u32>,
+}
+
 fn err(msg: impl Into<String>) -> Error {
     Error::Tracker(msg.into())
 }
@@ -105,9 +122,34 @@ async fn http_announce(
         Event::Stopped => full.push_str("&event=stopped"),
         Event::Completed => full.push_str("&event=completed"),
     }
-    let resp = http.get(&full).send().await.map_err(|e| err(e.to_string()))?;
-    let body = resp.bytes().await.map_err(|e| err(e.to_string()))?;
-    parse_http_response(&body)
+    let resp = http.get(&full).send().await.map_err(|e| err(request_error(&e)))?;
+    let status = resp.status();
+    let body = resp.bytes().await.map_err(|e| err(request_error(&e)))?;
+    // A tracker that refuses says why in a bencoded body, whatever the status.
+    match parse_http_response(&body) {
+        Err(_) if !status.is_success() => Err(err(format!("the tracker answered HTTP {status}"))),
+        other => other,
+    }
+}
+
+/// reqwest's message without the URL, which holds the user's passkey.
+fn request_error(e: &reqwest::Error) -> String {
+    use std::error::Error as _;
+    if e.is_timeout() {
+        return "the tracker did not answer in time".into();
+    }
+    let mut cause = e.source();
+    let mut last = None;
+    while let Some(c) = cause {
+        last = Some(c.to_string());
+        cause = c.source();
+    }
+    match last {
+        Some(why) if e.is_connect() => format!("could not connect: {why}"),
+        Some(why) => why,
+        None if e.is_connect() => "could not connect".into(),
+        None => "the request failed".into(),
+    }
 }
 
 fn parse_http_response(body: &[u8]) -> Result<AnnounceResponse, Error> {

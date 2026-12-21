@@ -52,6 +52,14 @@ const ICONS = {
   settings: '<circle cx="8" cy="8" r="2"/><circle cx="8" cy="8" r="4.6"/><path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.15 1.15M11.25 11.25l1.15 1.15M3.6 12.4l1.15-1.15M11.25 4.75l1.15-1.15"/>',
   signout: '<path d="M6.5 2.5h-3v11h3M10 5l3 3-3 3M13 8H6.5"/>',
   x: '<path d="M4 4l8 8M12 4l-8 8"/>',
+  list: '<path d="M5.5 4.5H13M5.5 8H13M5.5 11.5H13"/><path d="M3 4.5h.01M3 8h.01M3 11.5h.01"/>',
+  down: '<path d="M8 2.5v8M5 7.5l3 3 3-3M3.5 13.5h9"/>',
+  up: '<path d="M8 13.5v-8M5 8.5l3-3 3 3M3.5 2.5h9"/>',
+  check: '<path d="M3 8.5l3.2 3.2L13 5"/>',
+  clock: '<circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.2l2 1.3"/>',
+  bolt: '<path d="M9 2L4 9h3.5L7 14l5-7H8.5z"/>',
+  alert: '<circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.5M8 11h.01"/>',
+  folder: '<path d="M2.5 12.5v-9h4l1.5 1.5h5.5v7.5z"/>',
 };
 function icon(name) {
   const el = h('span', { class: 'ico', 'aria-hidden': 'true' });
@@ -148,13 +156,16 @@ const COLUMNS = [
   { key: 'eta', label: 'ETA', cls: 'c-eta r', get: (t) => (t.eta_seconds == null ? Infinity : t.eta_seconds) },
   { key: 'ratio', label: 'Ratio', cls: 'c-ratio r', get: (t) => (t.size_bytes ? t.uploaded_bytes / t.size_bytes : 0) },
 ];
+// The same status filters as the desktop app's sidebar, plus the queue.
 const FILTERS = [
-  ['all', 'All', () => true],
-  ['downloading', 'Downloading', (t) => ['downloading', 'fetching_metadata', 'checking', 'moving'].includes(t.state)],
-  ['seeding', 'Seeding', (t) => t.state === 'seeding'],
-  ['queued', 'Queued', (t) => t.state === 'queued'],
-  ['paused', 'Paused', (t) => t.state === 'paused'],
-  ['error', 'Error', (t) => t.state === 'error'],
+  ['all', 'All', () => true, 'list'],
+  ['downloading', 'Downloading', (t) => ['downloading', 'fetching_metadata', 'checking', 'moving'].includes(t.state), 'down'],
+  ['seeding', 'Seeding', (t) => t.state === 'seeding', 'up'],
+  ['completed', 'Completed', (t) => t.size_bytes > 0 && t.completed_bytes === t.size_bytes, 'check'],
+  ['queued', 'Queued', (t) => t.state === 'queued', 'clock'],
+  ['paused', 'Paused', (t) => t.state === 'paused', 'pause'],
+  ['active', 'Active', (t) => t.download_rate > 0 || t.upload_rate > 0, 'bolt'],
+  ['error', 'Errored', (t) => t.state === 'error', 'alert'],
 ];
 
 let ui = {};
@@ -170,6 +181,7 @@ function showMain() {
     bottom: tool('bottom', 'Move to bottom', () => moveSelected('bottom'), 'ghost compact queue'),
     remove: tool('remove', 'Remove', () => showRemove(), 'danger'),
     filters: h('div', { class: 'filters' }),
+    side: h('nav', { class: 'side', 'aria-label': 'Filters' }),
     head: h('tr'),
     body: h('tbody'),
     empty: h('div', { class: 'empty' }),
@@ -188,7 +200,8 @@ function showMain() {
     tool('signout', 'Sign out', async () => { await fetch('/api/logout', { method: 'POST' }); showLogin(); }, 'ghost compact'));
   const table = h('table', {}, h('thead', {}, ui.head), ui.body);
   const list = h('div', { class: 'list', onclick: (e) => { if (e.target === list || e.target === ui.empty) select(null); } }, table, ui.empty);
-  $app.replaceChildren(header, ui.filters, list, ui.foot);
+  // Wide windows get the sidebar; narrow ones the row of chips instead.
+  $app.replaceChildren(header, h('div', { class: 'body' }, ui.side, h('div', { class: 'main' }, ui.filters, list)), ui.foot);
   state.rows.clear();
 
   // Dropping .torrent files anywhere opens the add dialog with them.
@@ -240,15 +253,38 @@ function visible() {
     });
 }
 
+// The sidebar: status, then the categories and tags in use. A label that
+// is already chosen goes back to "all" when it is pressed again.
+function renderSide(categories, tags) {
+  const row = (ico, label, count, on, pick) =>
+    h('button', { class: 'row' + (on ? ' on' : ''), type: 'button', 'aria-pressed': String(on), title: label, onclick: () => { pick(); render(); } },
+      icon(ico), h('span', { class: 'name' }, label), h('b', {}, String(count)));
+  const count = (pass) => state.torrents.filter(pass).length;
+  const rows = [h('h2', {}, 'Status'),
+    ...FILTERS.map(([id, label, pass, ico]) => row(ico, label, count(pass), state.filter === id, () => { state.filter = id; }))];
+  if (categories.length) {
+    rows.push(h('h2', {}, 'Categories'),
+      ...[...categories, ''].map((c) => row('folder', c || 'Uncategorized', count((t) => (t.category || '') === c), state.category === c,
+        () => { state.category = state.category === c ? null : c; })));
+  }
+  if (tags.length) {
+    rows.push(h('h2', {}, 'Tags'),
+      ...tags.map((g) => row('labels', g, count((t) => t.tags.includes(g)), state.tag === g, () => { state.tag = state.tag === g ? null : g; })),
+      row('labels', 'Untagged', count((t) => !t.tags.length), state.tag === '', () => { state.tag = state.tag === '' ? null : ''; }));
+  }
+  ui.side.replaceChildren(...rows);
+}
+
 function render() {
+  const categories = [...new Set(state.torrents.map((t) => t.category).filter(Boolean))].sort();
+  const tags = [...new Set(state.torrents.flatMap((t) => t.tags))].sort();
+  renderSide(categories, tags);
   ui.filters.replaceChildren(...[...FILTERS.map(([id, label, pass]) =>
     h('button', { class: 'chip' + (state.filter === id ? ' on' : ''), type: 'button', onclick: () => { state.filter = id; render(); } },
       label, h('b', {}, String(state.torrents.filter(pass).length)))),
     h('span', { class: 'spacer' }),
-    labelFilter('All categories', 'No category', [...new Set(state.torrents.map((t) => t.category).filter(Boolean))].sort(), state.category,
-      (v) => { state.category = v; render(); }),
-    labelFilter('All tags', 'No tags', [...new Set(state.torrents.flatMap((t) => t.tags))].sort(), state.tag,
-      (v) => { state.tag = v; render(); })].filter(Boolean));
+    labelFilter('All categories', 'No category', categories, state.category, (v) => { state.category = v; render(); }),
+    labelFilter('All tags', 'No tags', tags, state.tag, (v) => { state.tag = v; render(); })].filter(Boolean));
 
   ui.head.replaceChildren(...COLUMNS.map((c) =>
     h('th', { class: c.cls, onclick: () => {
@@ -515,6 +551,17 @@ async function showDetails() {
   const t = state.torrents.find((x) => state.selected.has(x.hash));
   if (!t) return;
   const files = (await act('torrents.files', { hash: t.hash })) || [];
+  // What each tracker said last: the place to look when nobody connects.
+  const asked = ((await act('torrents.get', { hash: t.hash })) || {}).trackers || [];
+  const ago = (at) => { const s = Math.max(0, Math.round(Date.now() / 1000 - at)); return s < 90 ? `${s} s ago` : s < 5400 ? `${Math.round(s / 60)} min ago` : `${Math.round(s / 3600)} h ago`; };
+  const said = (k) => k.state === 'error' ? k.error
+    : k.state === 'working' ? `${k.peers} peers${k.seeders == null ? '' : `, ${k.seeders} seeds and ${k.leechers ?? 0} downloading in the swarm`}`
+    : 'Not asked yet';
+  const trackers = asked.length ? h('div', { class: 'col' }, h('span', {}, 'Trackers'),
+    h('div', { class: 'trackers' }, asked.map((k) => [
+      h('span', { class: 'path', title: k.url }, k.url),
+      h('span', { class: k.state === 'error' ? 'bad' : k.state === 'working' ? '' : 'dim' }, said(k)),
+      h('span', { class: 'dim num' }, k.last_announce ? ago(k.last_announce) : '')]))) : null;
   const chooser = files.length ? fileList(files, (f) => f.download) : null;
   const row = (k, v) => [h('dt', {}, k), h('dd', {}, v)];
   const category = categoryField(t.category);
@@ -578,6 +625,7 @@ async function showDetails() {
       option('Stop at ratio', share(t.ratio_limit), 'Default', (v) => limits({ ratio_limit: shareValue(v) })),
       option('Stop after (minutes)', share(t.seed_minutes), 'Default', (v) => limits({ seed_minutes: shareValue(v) }))),
     h('div', { class: 'caption' }, 'Leave a seeding limit empty to follow the category and the settings, or write none to seed without it.'),
+    trackers,
     cross,
     chooser ? chooser.el : h('div', { class: 'dim' }, 'The file list is known once the metadata has been fetched.'),
   ], (close) => [

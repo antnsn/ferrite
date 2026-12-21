@@ -605,6 +605,15 @@ impl Session {
         torrents.iter().map(status).collect()
     }
 
+    /// How each tracker of a torrent answered last. Empty for a magnet link
+    /// that has no metadata yet: its trackers are only asked for peers.
+    pub fn trackers(&self, hash: &InfoHash) -> Result<Vec<crate::TrackerStatus>, Error> {
+        Ok(match self.entry(hash)? {
+            Entry::Torrent(t) => t.trackers.lock().unwrap().clone(),
+            Entry::Magnet(_) => Vec::new(),
+        })
+    }
+
     pub fn status(&self, hash: &InfoHash) -> Result<TorrentStatus, Error> {
         Ok(status(&self.entry(hash)?))
     }

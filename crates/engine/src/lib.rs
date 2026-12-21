@@ -19,6 +19,7 @@ pub mod upnp;
 mod transport;
 mod utp;
 pub mod tracker;
+pub use tracker::TrackerStatus;
 pub mod wire;
 
 pub use ipfilter::IpFilter;

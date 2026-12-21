@@ -9,6 +9,7 @@
 
 pub mod cross_seed;
 pub mod mcp;
+pub mod remote;
 mod policy;
 pub mod rss;
 pub mod server;
@@ -756,6 +757,16 @@ fn base64_decode(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// A tracker URL without its path and query, which hold the user's passkey
+/// on private trackers: `https://tracker.example:443/…`.
+fn tracker_address(url: &str) -> String {
+    let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
+    let host = rest.split(['/', '?']).next().unwrap_or("");
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    let more = if rest.len() > host.len() + 1 { "/…" } else { "" };
+    if scheme.is_empty() { format!("{host}{more}") } else { format!("{scheme}://{host}{more}") }
+}
+
 /// `Err` is a message fit to show the caller.
 pub fn call_as(ctrl: &Controller, method: &str, params: &Value, access: Access) -> Result<Value, String> {
     let s = &ctrl.session;
@@ -801,7 +812,27 @@ pub fn call_as(ctrl: &Controller, method: &str, params: &Value, access: Access) 
         }
         "torrents.get" => {
             let hash = find_hash(&s.torrents(), str_param(params, "hash")?)?;
-            Ok(torrent_json(ctrl, &s.status(&hash).map_err(e)?))
+            let mut torrent = torrent_json(ctrl, &s.status(&hash).map_err(e)?);
+            let unix = |t: Option<std::time::SystemTime>| t.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
+            let trackers: Vec<Value> = s
+                .trackers(&hash)
+                .map_err(e)?
+                .iter()
+                .map(|t| {
+                    json!({
+                        "url": tracker_address(&t.url),
+                        "state": t.state,
+                        "last_announce": unix(t.last_announce),
+                        "next_announce": unix(t.next_announce),
+                        "error": t.error,
+                        "peers": t.peers,
+                        "seeders": t.seeders,
+                        "leechers": t.leechers,
+                    })
+                })
+                .collect();
+            torrent["trackers"] = Value::Array(trackers);
+            Ok(torrent)
         }
         "torrents.inspect" => {
             let bytes = base64_decode(str_param(params, "data_base64")?).ok_or("data_base64 is not valid base64")?;

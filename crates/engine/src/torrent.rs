@@ -390,6 +390,8 @@ pub(crate) struct Torrent {
     /// Indices of newly verified pieces, fanned out to every peer task.
     pub have_tx: broadcast::Sender<u32>,
     pub removed: AtomicBool,
+    /// One entry per tracker in `meta.trackers`, kept by its `tracker_loop`.
+    pub trackers: Mutex<Vec<tracker::TrackerStatus>>,
     /// Held while resume data is written, so that a removal cannot slip in
     /// between the check of `removed` and the write.
     pub saving: Mutex<()>,
@@ -456,7 +458,9 @@ impl Torrent {
         let need_check = have.is_none();
         let state = State::new(&meta, have, need_check);
         let complete = state.is_done();
+        let trackers = meta.trackers.iter().map(|url| tracker::TrackerStatus { url: url.clone(), state: "waiting", ..Default::default() }).collect();
         let t = Torrent {
+            trackers: Mutex::new(trackers),
             storage: Storage::new(&save_dir, &meta),
             meta,
             save_dir,
@@ -605,8 +609,8 @@ pub(crate) async fn run(t: Arc<Torrent>, ctx: Arc<Ctx>, need_check: bool) {
     if !t.meta.private {
         tokio::spawn(dht_loop(t.clone(), ctx.clone()));
     }
-    for url in &t.meta.trackers {
-        tokio::spawn(tracker_loop(t.clone(), ctx.clone(), url.clone()));
+    for (index, url) in t.meta.trackers.iter().enumerate() {
+        tokio::spawn(tracker_loop(t.clone(), ctx.clone(), index, url.clone()));
     }
 
     let mut ctl = t.control.subscribe();
@@ -695,7 +699,12 @@ fn connect_more(t: &Arc<Torrent>, ctx: &Arc<Ctx>) {
     }
 }
 
-async fn tracker_loop(t: Arc<Torrent>, ctx: Arc<Ctx>, url: String) {
+async fn tracker_loop(t: Arc<Torrent>, ctx: Arc<Ctx>, index: usize, url: String) {
+    let note = |change: &dyn Fn(&mut tracker::TrackerStatus)| {
+        if let Some(status) = t.trackers.lock().unwrap().get_mut(index) {
+            change(status);
+        }
+    };
     let mut ctl = t.control.subscribe();
     let mut complete = t.complete.subscribe();
     let mut event = Event::Started;
@@ -716,16 +725,30 @@ async fn tracker_loop(t: Arc<Torrent>, ctx: Arc<Ctx>, url: String) {
         }
 
         let params = t.announce_params(&ctx, event);
+        let sent = std::time::SystemTime::now();
         let res = timeout(Duration::from_secs(45), ctx.announce(&url, &params)).await;
         let wait = match res {
             Ok(Ok(resp)) => {
                 announced = true;
                 event = Event::None;
+                note(&|s| {
+                    (s.state, s.error) = ("working", None);
+                    (s.peers, s.seeders, s.leechers) = (resp.peers.len(), resp.seeders, resp.leechers);
+                });
                 t.state.lock().unwrap().add_candidates(resp.peers);
                 Duration::from_secs(resp.interval.clamp(60, 3600) as u64)
             }
-            _ => Duration::from_secs(120),
+            failed => {
+                let why = match failed {
+                    Ok(Err(crate::Error::Tracker(why))) => why,
+                    Ok(Err(other)) => other.to_string(),
+                    _ => "the tracker did not answer in time".into(),
+                };
+                note(&|s| (s.state, s.error, s.peers) = ("error", Some(why.clone()), 0));
+                Duration::from_secs(120)
+            }
         };
+        note(&|s| (s.last_announce, s.next_announce) = (Some(sent), Some(std::time::SystemTime::now() + wait)));
 
         tokio::select! {
             _ = sleep(wait) => {}

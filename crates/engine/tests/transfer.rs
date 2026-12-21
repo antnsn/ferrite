@@ -898,3 +898,61 @@ async fn through_a_proxy() {
     })
     .await;
 }
+
+/// A stand-in HTTP tracker that gives every announce the same answer.
+async fn tracker_answering(status: &'static str, body: &'static [u8]) -> SocketAddr {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut c, _)) = listener.accept().await else { return };
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    let Ok(b) = c.read_u8().await else { return };
+                    head.push(b);
+                }
+                let mut reply = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).into_bytes();
+                reply.extend_from_slice(body);
+                let _ = c.write_all(&reply).await;
+            });
+        }
+    });
+    addr
+}
+
+/// What each tracker said is there to read: a seeding torrent that nobody
+/// finds is usually a tracker saying no, and it says why.
+#[tokio::test(flavor = "multi_thread")]
+async fn tracker_status_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("data.bin"), random_bytes(100_000)).unwrap();
+    let working = tracker_answering("200 OK", b"d8:completei4e10:incompletei2e8:intervali900e5:peers6:\x7f\x00\x00\x01\x1a\xe1e").await;
+    let refusing = tracker_answering("200 OK", b"d14:failure reason25:Your client is not listede").await;
+    let forbidden = tracker_answering("403 Forbidden", b"<html>no</html>").await;
+    let trackers = [
+        format!("http://{working}/secret-passkey/announce"),
+        format!("http://{refusing}/announce"),
+        format!("http://{forbidden}/announce"),
+        "http://127.0.0.1:9/announce".to_string(),
+    ];
+    let torrent = create_torrent(&dir.path().join("data.bin"), 65536, &trackers).unwrap();
+
+    let session = Session::new(config(dir.path(), None), tokio::runtime::Handle::current()).unwrap();
+    let hash = session.add_torrent_bytes(&torrent, None).unwrap();
+    assert!(session.trackers(&hash).unwrap().iter().all(|t| t.state == "waiting" && t.last_announce.is_none()));
+    wait_for(&session, &hash, TorrentState::Seeding).await;
+    wait_until("every tracker to answer or fail", || session.trackers(&hash).unwrap().iter().all(|t| t.state != "waiting")).await;
+
+    let status = session.trackers(&hash).unwrap();
+    assert_eq!(status.iter().map(|t| t.url.as_str()).collect::<Vec<_>>(), trackers.iter().map(String::as_str).collect::<Vec<_>>());
+    assert!(status.iter().all(|t| t.last_announce.is_some() && t.next_announce > t.last_announce));
+    let [ok, refused, http, dead] = &status[..] else { panic!("four trackers") };
+    assert_eq!((ok.state, &ok.error, ok.peers, ok.seeders, ok.leechers), ("working", &None, 1, Some(4), Some(2)));
+    assert_eq!((refused.state, refused.error.as_deref()), ("error", Some("Your client is not listed")));
+    assert_eq!((http.state, http.error.as_deref()), ("error", Some("the tracker answered HTTP 403 Forbidden")));
+    let why = dead.error.as_deref().unwrap();
+    assert!(dead.state == "error" && !why.contains("announce") && !why.contains("127.0.0.1:9/"), "no URL in the message: {why}");
+    session.shutdown();
+}
