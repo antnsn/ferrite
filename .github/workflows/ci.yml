@@ -41,44 +41,7 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
-  binaries:
-    name: Binaries (${{ matrix.name }})
-    needs: test
-    if: github.event_name == 'push'
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: linux-x86_64, os: ubuntu-latest, packages: "-p ferrite-daemon -p ferrite-cli", files: "ferrite-daemon ferrite-cli" }
-          - { name: macos-arm64, os: macos-latest, packages: "-p ferrite-daemon -p ferrite-cli -p ferrite-macos", files: "ferrite-daemon ferrite-cli" }
-          - { name: windows-x86_64, os: windows-latest, packages: "--workspace", files: "ferrite.exe ferrite-daemon.exe ferrite-cli.exe" }
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: release
-      - name: Build
-        run: cargo build --release --locked ${{ matrix.packages }}
-      - name: Collect
-        shell: bash
-        run: |
-          mkdir dist
-          for f in ${{ matrix.files }}; do cp "target/release/$f" dist/; done
-          cp README.md LICENSE-MIT LICENSE-APACHE dist/
-      # Zipped here: an artifact upload does not keep what makes a file executable.
-      - name: Ferrite.app
-        if: runner.os == 'macOS'
-        run: |
-          apps/macos/bundle.sh target/release
-          ditto -c -k --keepParent target/release/Ferrite.app dist/Ferrite.app.zip
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ferrite-${{ matrix.name }}
-          path: dist
+  # Release binaries are built by release.yml when a version is tagged.
 
   docker:
     name: Docker image
