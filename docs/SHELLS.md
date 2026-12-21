@@ -122,7 +122,9 @@ open-file (Ctrl/Cmd+O) → `Command::AddTorrent`, paste (Ctrl/Cmd+V, when
 `!view.wants_text()`) → `Command::AddMagnet`, find (Ctrl/Cmd+F) →
 `view.focus_search()`. Do not send them while a dialog, a panel or the
 settings page is open (`view.dialog_open()`, `view.panel_open()`,
-`view.settings_open()`). Select-all can always be sent: the view gives it to
+`view.settings_open()`). Find is the exception on the settings page, which
+has a search field of its own: there `view.focus_search()` goes to that
+field. Select-all can always be sent: the view gives it to
 the text field when there is one. On macOS, map Cmd to `Modifiers::ctrl`.
 
 ### Actions
