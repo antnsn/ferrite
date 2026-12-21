@@ -1347,6 +1347,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         }
                         _ => {}
                     }
+                } else if vk == 0x46 && mods.ctrl {
+                    // Ctrl+F on the settings page: its own search field.
+                    if with_app(|app| app.view.focus_search()) == Some(true) {
+                        invalidate(hwnd);
+                    }
                 }
             }
             WM_CHAR => {
