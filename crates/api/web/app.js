@@ -256,6 +256,11 @@ function visible() {
 // The sidebar: status, then the categories and tags in use. A label that
 // is already chosen goes back to "all" when it is pressed again.
 function renderSide(categories, tags) {
+  // Drawn again only when something in it changed: a button replaced under
+  // the pointer loses its click.
+  const key = JSON.stringify([state.filter, state.category, state.tag, state.torrents.map((t) => [t.state, t.category, t.tags, t.size_bytes === t.completed_bytes, t.download_rate > 0 || t.upload_rate > 0])]);
+  if (key === ui.sideKey) return;
+  ui.sideKey = key;
   const row = (ico, label, count, on, pick) =>
     h('button', { class: 'row' + (on ? ' on' : ''), type: 'button', 'aria-pressed': String(on), title: label, onclick: () => { pick(); render(); } },
       icon(ico), h('span', { class: 'name' }, label), h('b', {}, String(count)));
@@ -279,12 +284,19 @@ function render() {
   const categories = [...new Set(state.torrents.map((t) => t.category).filter(Boolean))].sort();
   const tags = [...new Set(state.torrents.flatMap((t) => t.tags))].sort();
   renderSide(categories, tags);
-  ui.filters.replaceChildren(...[...FILTERS.map(([id, label, pass]) =>
-    h('button', { class: 'chip' + (state.filter === id ? ' on' : ''), type: 'button', onclick: () => { state.filter = id; render(); } },
-      label, h('b', {}, String(state.torrents.filter(pass).length)))),
-    h('span', { class: 'spacer' }),
-    labelFilter('All categories', 'No category', categories, state.category, (v) => { state.category = v; render(); }),
-    labelFilter('All tags', 'No tags', tags, state.tag, (v) => { state.tag = v; render(); })].filter(Boolean));
+  // The list is drawn every second. A drop-down that is replaced while it
+  // is open closes, so the row is only built again when it would differ.
+  const counts = FILTERS.map(([, , pass]) => state.torrents.filter(pass).length);
+  const filtersKey = JSON.stringify([state.filter, counts, categories, tags, state.category, state.tag]);
+  if (filtersKey !== ui.filtersKey) {
+    ui.filtersKey = filtersKey;
+    ui.filters.replaceChildren(...[...FILTERS.map(([id, label], i) =>
+      h('button', { class: 'chip' + (state.filter === id ? ' on' : ''), type: 'button', onclick: () => { state.filter = id; render(); } },
+        label, h('b', {}, String(counts[i])))),
+      h('span', { class: 'spacer' }),
+      labelFilter('All categories', 'No category', categories, state.category, (v) => { state.category = v; render(); }),
+      labelFilter('All tags', 'No tags', tags, state.tag, (v) => { state.tag = v; render(); })].filter(Boolean));
+  }
 
   ui.head.replaceChildren(...COLUMNS.map((c) =>
     h('th', { class: c.cls, onclick: () => {
