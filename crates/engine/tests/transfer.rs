@@ -676,7 +676,20 @@ async fn utp_transport() {
         let leecher = Session::new(cfg, rt.clone()).unwrap();
         leecher.add_torrent_bytes(&torrent, None).unwrap();
         if works {
-            leecher.add_peer(&hash, addr).unwrap();
+            // Offer the seeder until the download is done, as a tracker's
+            // next announce would. A single attempt can be lost: the seeder
+            // may not have switched transports yet, and an address that
+            // failed is forgotten rather than tried again. A pairing that
+            // cannot connect at all still times out below.
+            for _ in 0..600 {
+                if leecher.status(&hash).unwrap().state == TorrentState::Seeding {
+                    break;
+                }
+                leecher.add_peer(&hash, addr).unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            // Shown only if the wait below gives up: which pairing it was.
+            eprintln!("{seeding:?} -> {leeching:?} ({encryption:?}): seeder has {} connections, {:?}", seeder.connections(), seeder.status(&hash).unwrap());
             wait_for(&leecher, &hash, TorrentState::Seeding).await;
             assert!(std::fs::read(dir.path().join("data.bin")).unwrap() == data, "{seeding:?} -> {leeching:?}");
         } else {

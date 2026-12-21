@@ -1022,31 +1022,47 @@ fn incoming(inner: &Arc<Inner>, stream: Io, addr: SocketAddr) {
     });
 }
 
+/// A socket bound for listening on `addr`, as `std` would bind it, except
+/// that on Windows nobody else may hold the port on any address. Windows
+/// otherwise lets our `0.0.0.0:port` share the number with another program's
+/// `127.0.0.1:port` (or one on the LAN address), and then delivers what is
+/// sent to that address to the other program: the bind succeeds and the
+/// socket hears nothing. Refused instead, the caller picks another port.
+fn bind_socket(addr: SocketAddr, kind: socket2::Type) -> std::io::Result<socket2::Socket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let protocol = if kind == Type::STREAM { Protocol::TCP } else { Protocol::UDP };
+    let sock = Socket::new(Domain::for_address(addr), kind, Some(protocol))?;
+    if addr.is_ipv6() {
+        // IPv6 only, so that it does not collide with the IPv4 socket on
+        // systems where an IPv6 socket would otherwise take both.
+        sock.set_only_v6(true)?;
+    }
+    #[cfg(windows)]
+    sock.set_exclusive_address(true)?;
+    #[cfg(unix)]
+    if kind == Type::STREAM {
+        sock.set_reuse_address(true)?;
+    }
+    sock.bind(&addr.into())?;
+    if kind == Type::STREAM {
+        sock.listen(1024)?;
+    }
+    Ok(sock)
+}
+
 /// IPv6 companions to the IPv4 sockets, on the same port numbers: a peer
 /// listener and, for the DHT, a UDP socket. Either may be missing, when
 /// the machine has no IPv6 or the port is taken there.
 fn bind_v6(tcp_port: u16, udp_port: Option<u16>) -> (Option<std::net::TcpListener>, Option<std::net::UdpSocket>) {
-    use socket2::{Domain, Protocol, Socket, Type};
-    let bind = |kind: Type, protocol: Protocol, port: u16| -> std::io::Result<Socket> {
-        let sock = Socket::new(Domain::IPV6, kind, Some(protocol))?;
-        // IPv6 only, so that it does not collide with the IPv4 socket on
-        // systems where an IPv6 socket would otherwise take both.
-        sock.set_only_v6(true)?;
-        #[cfg(unix)]
-        if kind == Type::STREAM {
-            sock.set_reuse_address(true)?;
-        }
-        sock.bind(&SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)).into())?;
-        Ok(sock)
-    };
-    let tcp = bind(Type::STREAM, Protocol::TCP, tcp_port)
+    use socket2::Type;
+    let any = |port: u16| SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port));
+    let tcp = bind_socket(any(tcp_port), Type::STREAM)
         .and_then(|sock| {
-            sock.listen(1024)?;
             sock.set_nonblocking(true)?;
             Ok(std::net::TcpListener::from(sock))
         })
         .ok();
-    let udp = udp_port.and_then(|port| bind(Type::DGRAM, Protocol::UDP, port).ok()).map(std::net::UdpSocket::from);
+    let udp = udp_port.and_then(|port| bind_socket(any(port), Type::DGRAM).ok()).map(std::net::UdpSocket::from);
     (tcp, udp)
 }
 
@@ -1056,27 +1072,60 @@ fn bind_v6(tcp_port: u16, udp_port: Option<u16>) -> (Option<std::net::TcpListene
 /// running without the DHT. As a last resort the DHT gets a port of its own:
 /// announces carry the TCP port explicitly, so the two need not match.
 fn bind_ports(wanted: u16, want_udp: bool) -> std::io::Result<(std::net::TcpListener, Option<std::net::UdpSocket>)> {
-    use std::net::{TcpListener, UdpSocket};
+    use socket2::Type;
+    use std::net::{Ipv4Addr, TcpListener, UdpSocket};
+    let any = |port: u16| SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+    let udp_on = |port: u16| bind_socket(any(port), Type::DGRAM).map(UdpSocket::from);
     let mut fallback = None;
     for attempt in 0..16 {
         let port = if attempt == 0 { wanted } else { 0 };
-        let listener = match TcpListener::bind(("0.0.0.0", port)) {
-            Ok(l) => l,
+        let listener = match bind_socket(any(port), Type::STREAM) {
+            Ok(l) => TcpListener::from(l),
             Err(_) if attempt == 0 && wanted != 0 => continue,
             Err(e) => return Err(e),
         };
         if !want_udp {
             return Ok((listener, None));
         }
-        match UdpSocket::bind(("0.0.0.0", listener.local_addr()?.port())) {
+        match udp_on(listener.local_addr()?.port()) {
             Ok(udp) => return Ok((listener, Some(udp))),
             // Keep the configured TCP port if only UDP is taken.
             Err(_) if attempt == 0 && wanted != 0 => {
-                return Ok((listener, UdpSocket::bind(("0.0.0.0", 0)).ok()));
+                return Ok((listener, udp_on(0).ok()));
             }
             Err(_) => fallback = Some(listener),
         }
     }
     let listener = fallback.ok_or_else(|| std::io::Error::other("no free port"))?;
-    Ok((listener, UdpSocket::bind(("0.0.0.0", 0)).ok()))
+    Ok((listener, udp_on(0).ok()))
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    /// Windows hands out `0.0.0.0:port` while another program holds
+    /// `127.0.0.1:port`, and then gives that program what is sent to
+    /// loopback. A session must not end up on such a port.
+    #[test]
+    fn a_port_someone_holds_on_one_address_is_not_taken() {
+        let other = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = other.local_addr().unwrap().port();
+        assert!(bind_socket(SocketAddr::from(([0, 0, 0, 0], port)), socket2::Type::DGRAM).is_err());
+
+        // Asked for that port, the session keeps it for TCP if it can and
+        // moves the UDP side elsewhere, rather than going deaf.
+        if let Ok((listener, udp)) = bind_ports(port, true) {
+            let udp_port = udp.unwrap().local_addr().unwrap().port();
+            assert_ne!(udp_port, port);
+            drop(listener);
+        }
+
+        // And once ours, nobody takes it from under us.
+        let (_listener, udp) = bind_ports(0, true).unwrap();
+        let udp = udp.unwrap();
+        let ours = udp.local_addr().unwrap().port();
+        assert!(std::net::UdpSocket::bind(("127.0.0.1", ours)).is_err());
+        assert!(std::net::TcpListener::bind(("127.0.0.1", ours)).is_err());
+    }
 }
