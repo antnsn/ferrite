@@ -230,7 +230,13 @@ fn same_origin(req: &Request) -> bool {
 
 async fn respond(web: &Arc<Web>, req: &Request) -> Response {
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/") | ("GET", "/index.html") => Response::asset("text/html; charset=utf-8", INDEX),
+        // The page names its script and style by version, so that a browser
+        // holding on to old copies asks for the new ones after an update.
+        ("GET", "/") | ("GET", "/index.html") => {
+            let version = concat!("?v=", env!("CARGO_PKG_VERSION"));
+            let page = INDEX.replace("\"/app.css\"", &format!("\"/app.css{version}\"")).replace("\"/app.js\"", &format!("\"/app.js{version}\""));
+            Response::asset("text/html; charset=utf-8", &page)
+        }
         ("GET", "/app.js") => Response::asset("text/javascript; charset=utf-8", SCRIPT),
         ("GET", "/app.css") => Response::asset("text/css; charset=utf-8", STYLE),
         ("GET", "/logo.svg") | ("GET", "/favicon.ico") => Response::asset("image/svg+xml", LOGO),
@@ -447,6 +453,12 @@ mod tests {
         let (status, headers, body) = http(addr, "GET", "/", None, "").await;
         assert!(status.contains("200") && body.contains("<title>Ferrite</title>"));
         assert!(headers.contains("X-Frame-Options: DENY"));
+        // The page asks for this version's script and style, which are served
+        // whatever the version asked for.
+        let script = concat!("\"/app.js?v=", env!("CARGO_PKG_VERSION"), "\"");
+        assert!(body.contains(script) && body.contains("/app.css?v="), "{body}");
+        let (status, _, body) = http(addr, "GET", "/app.js?v=0.0.1", None, "").await;
+        assert!(status.contains("200") && body.contains("'use strict'"));
 
         // Nothing works before signing in.
         let rpc = r#"{"method":"status"}"#;

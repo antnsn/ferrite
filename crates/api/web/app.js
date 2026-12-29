@@ -299,6 +299,10 @@ async function refresh() {
     torrents.forEach((t, i) => { t.queue = i + 1; });
     state.torrents = torrents;
     state.status = status;
+    // Ferrite was updated under this page: load the new interface, unless
+    // that would throw away something being filled in.
+    if (state.version && state.version !== status.version && !document.querySelector('dialog[open]')) return location.reload();
+    state.version = state.version || status.version;
     const known = new Set(torrents.map((t) => t.hash));
     for (const hash of state.selected) if (!known.has(hash)) state.selected.delete(hash);
     render();
