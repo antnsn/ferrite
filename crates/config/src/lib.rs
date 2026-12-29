@@ -188,6 +188,8 @@ pub struct Interface {
     pub details_pane: bool,
     /// Its height in pixels.
     pub details_height: u32,
+    /// The columns of the torrent list, by key, separated by commas.
+    pub columns: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -291,6 +293,7 @@ impl Default for Interface {
             updates: "auto".into(),
             details_pane: true,
             details_height: 240,
+            columns: "num,name,size,progress,status,category,tags,peers,down,up,eta,ratio".into(),
         }
     }
 }
@@ -444,6 +447,7 @@ pub const FIELDS: &[Field] = &[
     Field { key: "interface.updates", label: "Updates", help: "Auto: new versions install themselves and take effect at the next start. Notify: only tell me. Off: never look.", kind: Kind::Choice(&["auto", "notify", "off"]), restart: false, user_only: false },
     Field { key: "interface.details_pane", label: "Details under the list", help: "Show what the selected torrent is doing, its trackers, peers and files, in a pane under the list.", kind: Kind::Bool, restart: false, user_only: false },
     Field { key: "interface.details_height", label: "Height of the details", help: "How tall the pane under the list is. Dragging its top edge changes this.", kind: Kind::Int { min: 120, max: 2000, unit: "px", zero: None }, restart: false, user_only: false },
+    Field { key: "interface.columns", label: "Columns of the list", help: "What the torrent list shows, separated by commas: num, name, size, progress, status, category, tags, peers, down, up, eta, ratio, added, completed, tracker, uploaded, remaining, seeding, down_limit, up_limit, activity, save_path, hash. A right-click on the list's header chooses them too.", kind: Kind::Text, restart: false, user_only: false },
     Field { key: "agents.enabled", label: "Remote control", help: "Let the Ferrite CLI and AI agents (MCP) control this app. Local connections only, protected by a token.", kind: Kind::Bool, restart: true, user_only: false },
     Field { key: "agents.port", label: "Remote control port", help: "Loopback TCP port the control interface listens on.", kind: Kind::Int { min: 1, max: 65535, unit: "", zero: None }, restart: true, user_only: false },
     Field { key: "agents.allow_delete_files", label: "Agents may delete files", help: "Allow remote-control clients to delete downloaded data when removing a torrent.", kind: Kind::Bool, restart: false, user_only: true },

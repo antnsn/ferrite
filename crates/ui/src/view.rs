@@ -17,7 +17,7 @@ use crate::panels::{Panel, PanelEvent, Request, Tag};
 use crate::scene::{Align, Edited, Font, Rect, Rgba, Scene, Text};
 use crate::settings::{PageAction, SettingsPage};
 use crate::sheet::SheetEvent;
-use crate::{format_eta, format_rate, format_size, format_state};
+use crate::{format_date, format_eta, format_rate, format_size, format_span, format_state, tracker_host};
 
 const TOOLBAR_H: f32 = 52.0;
 const SIDEBAR_W: f32 = 200.0;
@@ -264,45 +264,94 @@ enum ColId {
     Up,
     Eta,
     Ratio,
+    Added,
+    Completed,
+    Tracker,
+    Uploaded,
+    Remaining,
+    SeedTime,
+    DownLimit,
+    UpLimit,
+    Activity,
+    SavePath,
+    Hash,
 }
 
 struct Col {
     id: ColId,
+    /// What it is called in `interface.columns`.
+    key: &'static str,
     title: &'static str,
     /// Logical width; 0 means "take the remaining space".
     width: f32,
     align: Align,
 }
 
-const COLS: [Col; 12] = [
-    Col { id: ColId::Num, title: "#", width: 46.0, align: Align::Right },
-    Col { id: ColId::Name, title: "Name", width: 0.0, align: Align::Left },
-    Col { id: ColId::Size, title: "Size", width: 80.0, align: Align::Right },
-    Col { id: ColId::Progress, title: "Progress", width: 138.0, align: Align::Left },
-    Col { id: ColId::Status, title: "Status", width: 134.0, align: Align::Left },
-    Col { id: ColId::Category, title: "Category", width: 100.0, align: Align::Left },
-    Col { id: ColId::Tags, title: "Tags", width: 106.0, align: Align::Left },
-    Col { id: ColId::Peers, title: "Peers", width: 72.0, align: Align::Right },
-    Col { id: ColId::Down, title: "Down", width: 90.0, align: Align::Right },
-    Col { id: ColId::Up, title: "Up", width: 90.0, align: Align::Right },
-    Col { id: ColId::Eta, title: "ETA", width: 78.0, align: Align::Right },
-    Col { id: ColId::Ratio, title: "Ratio", width: 58.0, align: Align::Right },
+const COLS: [Col; 23] = [
+    Col { id: ColId::Num, key: "num", title: "#", width: 46.0, align: Align::Right },
+    Col { id: ColId::Name, key: "name", title: "Name", width: 0.0, align: Align::Left },
+    Col { id: ColId::Size, key: "size", title: "Size", width: 80.0, align: Align::Right },
+    Col { id: ColId::Progress, key: "progress", title: "Progress", width: 138.0, align: Align::Left },
+    Col { id: ColId::Status, key: "status", title: "Status", width: 134.0, align: Align::Left },
+    Col { id: ColId::Category, key: "category", title: "Category", width: 100.0, align: Align::Left },
+    Col { id: ColId::Tags, key: "tags", title: "Tags", width: 106.0, align: Align::Left },
+    Col { id: ColId::Peers, key: "peers", title: "Peers", width: 72.0, align: Align::Right },
+    Col { id: ColId::Down, key: "down", title: "Down", width: 90.0, align: Align::Right },
+    Col { id: ColId::Up, key: "up", title: "Up", width: 90.0, align: Align::Right },
+    Col { id: ColId::Eta, key: "eta", title: "ETA", width: 78.0, align: Align::Right },
+    Col { id: ColId::Ratio, key: "ratio", title: "Ratio", width: 58.0, align: Align::Right },
+    Col { id: ColId::Added, key: "added", title: "Added on", width: 136.0, align: Align::Left },
+    Col { id: ColId::Completed, key: "completed", title: "Completed on", width: 136.0, align: Align::Left },
+    Col { id: ColId::Tracker, key: "tracker", title: "Tracker", width: 150.0, align: Align::Left },
+    Col { id: ColId::Uploaded, key: "uploaded", title: "Uploaded", width: 86.0, align: Align::Right },
+    Col { id: ColId::Remaining, key: "remaining", title: "Remaining", width: 90.0, align: Align::Right },
+    Col { id: ColId::SeedTime, key: "seeding", title: "Seeding time", width: 104.0, align: Align::Right },
+    Col { id: ColId::DownLimit, key: "down_limit", title: "Down limit", width: 92.0, align: Align::Right },
+    Col { id: ColId::UpLimit, key: "up_limit", title: "Up limit", width: 88.0, align: Align::Right },
+    Col { id: ColId::Activity, key: "activity", title: "Last activity", width: 110.0, align: Align::Right },
+    Col { id: ColId::SavePath, key: "save_path", title: "Save path", width: 200.0, align: Align::Left },
+    Col { id: ColId::Hash, key: "hash", title: "Info hash", width: 150.0, align: Align::Left },
 ];
 const COL_NAME: usize = 1;
 const MIN_NAME_W: f32 = 220.0;
 /// Columns given up, in this order, when the window is too narrow.
-const HIDE_ORDER: [ColId; 10] = [
+const HIDE_ORDER: [ColId; 21] = [
+    ColId::Hash,
+    ColId::SavePath,
+    ColId::UpLimit,
+    ColId::DownLimit,
+    ColId::Activity,
+    ColId::SeedTime,
+    ColId::Remaining,
+    ColId::Uploaded,
+    ColId::Tracker,
+    ColId::Completed,
     ColId::Tags,
     ColId::Ratio,
     ColId::Num,
     ColId::Peers,
     ColId::Eta,
     ColId::Category,
+    ColId::Added,
     ColId::Size,
     ColId::Up,
     ColId::Status,
     ColId::Down,
 ];
+
+/// The menu that chooses the columns: one line for each but the name, and
+/// one that puts the usual ones back.
+const MENU_ROW: f32 = 28.0;
+const MENU_W: f32 = 196.0;
+const MENU_PAD: f32 = 6.0;
+const MENU_ITEMS: usize = COLS.len();
+const MENU_RESET: usize = MENU_ITEMS - 1;
+
+/// Which columns a setting of `interface.columns` asks for. The name always shows.
+fn shown_columns(list: &str) -> [bool; COLS.len()] {
+    let keys: Vec<&str> = list.split(',').map(str::trim).collect();
+    std::array::from_fn(|i| i == COL_NAME || keys.contains(&COLS[i].key))
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tool {
@@ -368,6 +417,8 @@ enum Hit {
     /// Index into [`View::side_rows`].
     Side(usize),
     Header(usize),
+    /// A line of the column menu, or the menu's own surface.
+    Menu(Option<usize>),
     AltLimits,
     Update,
     /// Index into the filtered, sorted order.
@@ -400,6 +451,10 @@ pub struct View {
     side_scroll: f32,
     /// Column and whether descending; `None` keeps the order torrents were added in.
     sort: Option<(usize, bool)>,
+    /// The columns asked for; some may still be left out for lack of room.
+    shown: [bool; COLS.len()],
+    /// Where the menu that chooses them was opened, while it is open.
+    col_menu: Option<(f32, f32)>,
     selected: HashSet<InfoHash>,
     /// Where shift-click ranges and arrow keys start from.
     anchor: Option<InfoHash>,
@@ -448,6 +503,8 @@ impl View {
             tags: Vec::new(),
             side_scroll: 0.0,
             sort: None,
+            shown: shown_columns(&Config::default().interface.columns),
+            col_menu: None,
             selected: HashSet::new(),
             anchor: None,
             scroll: 0.0,
@@ -537,6 +594,7 @@ impl View {
     /// The configuration to show on the settings page.
     pub fn set_config(&mut self, config: Config) -> bool {
         let mut changed = self.config != config;
+        self.shown = shown_columns(&config.interface.columns);
         if let Some(p) = &mut self.page {
             changed |= p.set_config(config.clone());
         }
@@ -928,7 +986,7 @@ impl View {
     /// (x, width) of each column. Hidden columns have zero width.
     fn columns(&self) -> [(f32, f32); COLS.len()] {
         let list = self.list();
-        let mut widths: [f32; COLS.len()] = std::array::from_fn(|i| COLS[i].width);
+        let mut widths: [f32; COLS.len()] = std::array::from_fn(|i| if self.shown[i] { COLS[i].width } else { 0.0 });
         let name_w = |widths: &[f32; COLS.len()]| list.w - widths.iter().sum::<f32>() - 10.0;
         for id in HIDE_ORDER {
             if name_w(&widths) >= MIN_NAME_W {
@@ -946,6 +1004,50 @@ impl View {
             x += w;
             col
         })
+    }
+
+    /// The column menu and its lines, while it is open over the list.
+    fn menu_layout(&self) -> Option<(Rect, Vec<Rect>)> {
+        let (x, y) = self.col_menu?;
+        if self.page.is_some() || self.dialog.is_some() || self.panel.is_some() {
+            return None;
+        }
+        // As many lines under each other as the window has room for.
+        let fit = ((self.height - 16.0 - 2.0 * MENU_PAD) / MENU_ROW).floor().max(1.0) as usize;
+        let across = MENU_ITEMS.div_ceil(fit.min(MENU_ITEMS));
+        let down = MENU_ITEMS.div_ceil(across);
+        let (w, h) = (across as f32 * MENU_W + 2.0 * MENU_PAD, down as f32 * MENU_ROW + 2.0 * MENU_PAD);
+        let x = x.min(self.width - w - 8.0).max(8.0);
+        let y = y.min(self.height - h - 8.0).max(8.0);
+        let lines = (0..MENU_ITEMS)
+            .map(|k| Rect::new(x + MENU_PAD + (k / down) as f32 * MENU_W, y + MENU_PAD + (k % down) as f32 * MENU_ROW, MENU_W, MENU_ROW))
+            .collect();
+        Some((Rect::new(x, y, w, h), lines))
+    }
+
+    /// The column a line of the menu stands for.
+    fn menu_column(k: usize) -> usize {
+        if k >= COL_NAME { k + 1 } else { k }
+    }
+
+    /// A line of the menu was chosen: show or hide its column.
+    fn menu_pick(&mut self, k: usize) -> Action {
+        let value = if k == MENU_RESET {
+            Config::default().interface.columns
+        } else {
+            let c = Self::menu_column(k);
+            self.shown[c] = !self.shown[c];
+            let keys: Vec<&str> = COLS.iter().enumerate().filter(|(i, _)| self.shown[*i]).map(|(_, c)| c.key).collect();
+            keys.join(",")
+        };
+        self.shown = shown_columns(&value);
+        self.config.interface.columns = value.clone();
+        // Sorting by a column that is gone could not be undone.
+        if self.sort.is_some_and(|(c, _)| !self.shown[c]) {
+            self.sort = None;
+            self.rebuild_order();
+        }
+        Action::Set { key: "interface.columns", value }
     }
 
     /// The toolbar buttons: each with its rectangle and whether its label
@@ -1066,6 +1168,10 @@ impl View {
     }
 
     fn hit(&self, x: f32, y: f32) -> Hit {
+        if let Some((menu, lines)) = self.menu_layout().filter(|(menu, _)| menu.contains(x, y)) {
+            let _ = menu;
+            return Hit::Menu(lines.iter().position(|r| r.contains(x, y)));
+        }
         if self.toolbar().contains(x, y) {
             if self.search_rect().contains(x, y) {
                 return Hit::Search;
@@ -1144,6 +1250,17 @@ impl View {
                     ColId::Up => a.up_rate.cmp(&b.up_rate),
                     ColId::Eta => a.eta.cmp(&b.eta),
                     ColId::Ratio => Self::ratio(a).partial_cmp(&Self::ratio(b)).unwrap_or(Ordering::Equal),
+                    ColId::Added => a.added_on.cmp(&b.added_on),
+                    ColId::Completed => a.completed_on.cmp(&b.completed_on),
+                    ColId::Tracker => tracker_host(&a.tracker).cmp(tracker_host(&b.tracker)),
+                    ColId::Uploaded => a.uploaded.cmp(&b.uploaded),
+                    ColId::Remaining => (a.total_size - a.completed.min(a.total_size)).cmp(&(b.total_size - b.completed.min(b.total_size))),
+                    ColId::SeedTime => a.seed_secs.cmp(&b.seed_secs),
+                    ColId::DownLimit => a.down_limit.cmp(&b.down_limit),
+                    ColId::UpLimit => a.up_limit.cmp(&b.up_limit),
+                    ColId::Activity => a.last_activity.cmp(&b.last_activity),
+                    ColId::SavePath => a.save_dir.cmp(&b.save_dir),
+                    ColId::Hash => a.info_hash.cmp(&b.info_hash),
                 };
                 if desc { ord.reverse() } else { ord }
             });
@@ -1170,6 +1287,19 @@ impl View {
             ColId::Eta => format_eta(t.eta),
             ColId::Ratio if t.uploaded == 0 || t.total_size == 0 => String::new(),
             ColId::Ratio => format!("{:.2}", Self::ratio(t)),
+            ColId::Added => format_date(t.added_on),
+            ColId::Completed => format_date(t.completed_on),
+            ColId::Tracker => tracker_host(&t.tracker).to_string(),
+            ColId::Uploaded if t.uploaded == 0 => String::new(),
+            ColId::Uploaded => format_size(t.uploaded),
+            ColId::Remaining if t.completed >= t.total_size => String::new(),
+            ColId::Remaining => format_size(t.total_size - t.completed),
+            ColId::SeedTime => format_span(t.seed_secs),
+            ColId::DownLimit => format_rate(t.down_limit),
+            ColId::UpLimit => format_rate(t.up_limit),
+            ColId::Activity => crate::pane::when((t.last_activity > 0).then_some(t.last_activity)),
+            ColId::SavePath => t.save_dir.to_string_lossy().into_owned(),
+            ColId::Hash => ferrite_engine::hex(&t.info_hash),
         }
     }
 
@@ -1241,6 +1371,9 @@ impl View {
 
     pub fn mouse_down(&mut self, x: f32, y: f32, button: MouseButton, mods: Modifiers, double: bool) -> Action {
         self.mouse = Some((x, y));
+        if self.menu_layout().is_none() {
+            self.col_menu = None;
+        }
         if let Some(d) = &mut self.dialog {
             if button == MouseButton::Right {
                 return Action::None;
@@ -1267,6 +1400,19 @@ impl View {
             return self.page_action(action);
         }
         let hit = self.hit(x, y);
+        if self.col_menu.is_some() {
+            if matches!(hit, Hit::Menu(_)) {
+                self.pressed = if button == MouseButton::Left { hit } else { Hit::None };
+                return Action::Redraw;
+            }
+            // A press anywhere else only puts the menu away, unless it asks
+            // for it again somewhere else on the header.
+            self.col_menu = None;
+            if !(button == MouseButton::Right && self.header().contains(x, y)) {
+                self.pressed = Hit::None;
+                return Action::Redraw;
+            }
+        }
         self.search_focus = hit == Hit::Search && button == MouseButton::Left;
         if self.search_focus {
             self.search.press(x, false);
@@ -1279,6 +1425,10 @@ impl View {
                         self.select_only(i);
                     }
                     Action::ContextMenu { x, y }
+                }
+                _ if self.header().contains(x, y) => {
+                    self.col_menu = Some((x, y));
+                    Action::Redraw
                 }
                 _ => Action::None,
             };
@@ -1377,6 +1527,7 @@ impl View {
                 }
             },
             Hit::Update => Action::Update,
+            Hit::Menu(Some(k)) => self.menu_pick(k),
             Hit::Pane(hit) => match self.pane.click(hit, &mut self.outbox) {
                 Clicked::Open(open) => {
                     self.clamp_scroll();
@@ -1456,6 +1607,10 @@ impl View {
         if let Some(p) = &mut self.page {
             let action = p.key(key);
             return self.page_action(action);
+        }
+        if self.col_menu.is_some() && key == Key::Escape {
+            self.col_menu = None;
+            return Action::Redraw;
         }
         if self.search_focus {
             match key {
@@ -1542,6 +1697,10 @@ impl View {
             d.paint(&mut layer, &self.theme, self.width, self.height, self.mouse);
         } else if let Some(p) = &self.panel {
             p.sheet().paint(&mut layer, &self.theme, self.width, self.height, self.mouse);
+        } else if self.menu_layout().is_some() {
+            self.paint_menu(&mut layer);
+            s.overlay = Some(Box::new(layer));
+            return s;
         } else {
             return s;
         }
@@ -1553,6 +1712,34 @@ impl View {
         }
         s.overlay = Some(Box::new(layer));
         s
+    }
+
+    fn paint_menu(&self, s: &mut Scene) {
+        let Some((menu, lines)) = self.menu_layout() else { return };
+        let th = &self.theme;
+        s.stroke(menu, th.panel, 10.0, 1.0, th.hairline.alpha(th.hairline.3.saturating_mul(2)));
+        let hover = self.mouse.map_or(Hit::None, |(x, y)| self.hit(x, y));
+        let placed = self.columns();
+        for (k, r) in lines.iter().enumerate() {
+            if hover == Hit::Menu(Some(k)) {
+                s.fill(r.inset(1.0, 1.0), th.hover, 6.0);
+            }
+            let label = Rect::new(r.x + 32.0, r.y, r.w - 40.0, r.h);
+            if k == MENU_RESET {
+                s.text("Reset to the usual ones", label, TEXT, th.text_dim, Font::Regular, Align::Left);
+                continue;
+            }
+            let c = Self::menu_column(k);
+            let title = if COLS[c].id == ColId::Num { "Place in the queue" } else { COLS[c].title };
+            if self.shown[c] {
+                s.text(icon::CHECK, Rect::new(r.x + 8.0, r.y, 18.0, r.h), 11.0, th.accent, Font::Icon, Align::Center);
+            }
+            s.text(title, label, TEXT, if self.shown[c] { th.text } else { th.text_dim }, Font::Regular, Align::Left);
+            // Asked for, but the window is too narrow for it right now.
+            if self.shown[c] && placed[c].1 <= 0.0 {
+                s.text("no room", label, TEXT_SMALL, th.text_dim, Font::Regular, Align::Right);
+            }
+        }
     }
 
     fn paint_toast(&self, s: &mut Scene) {
@@ -1869,6 +2056,11 @@ mod tests {
             down_limit: 0,
             up_limit: 0,
             limit_reached: false,
+            added_on: 1_800_000_000 + n as u64 * 86_400,
+            completed_on: 0,
+            last_activity: 0,
+            seed_secs: 0,
+            tracker: format!("https://tracker{n}.example:443/announce"),
         }
     }
 
@@ -1945,6 +2137,55 @@ mod tests {
         assert_eq!(crate::format_state(&t), "Paused");
         (t.total_size, t.completed) = (1000, 1000);
         assert_eq!(crate::format_state(&t), "Completed");
+    }
+
+    #[test]
+    fn the_header_menu_chooses_the_columns() {
+        let mut v = view();
+        v.resize(1500.0, 700.0);
+        let none = Modifiers::default();
+        let added = COLS.iter().position(|c| c.id == ColId::Added).unwrap();
+        assert_eq!(v.columns()[added].1, 0.0, "not one of the usual columns");
+
+        // A right-click on the header opens the menu; nothing is sorted.
+        let h = v.header();
+        assert_eq!(v.mouse_down(h.x + 300.0, h.y + 10.0, MouseButton::Right, none, false), Action::Redraw);
+        let (_, lines) = v.menu_layout().expect("the menu is open");
+        assert!(v.scene().overlay.is_some_and(|o| o.texts.iter().any(|t| t.text == "Added on")));
+
+        // Its line for "Added on" shows the column and saves the choice.
+        let line = lines[added - 1];
+        let action = click(&mut v, line.x + 40.0, line.y + 10.0, none);
+        let Action::Set { key: "interface.columns", value } = action else { panic!("{action:?}") };
+        assert_eq!(value, "num,name,size,progress,status,category,tags,peers,down,up,eta,ratio,added");
+        assert!(v.columns()[added].1 > 0.0);
+        assert!(v.scene().texts.iter().any(|t| t.text == crate::format_date(1_800_000_000 + 86_400)));
+        assert_eq!(v.sort, None);
+
+        // The menu stays for more choices; choosing again hides the column.
+        let action = click(&mut v, line.x + 40.0, line.y + 10.0, none);
+        assert!(matches!(action, Action::Set { value, .. } if !value.contains("added")));
+        // The last line puts the usual ones back.
+        let size = lines[1];
+        click(&mut v, size.x + 40.0, size.y + 10.0, none);
+        assert!(!v.shown[2]);
+        let reset = lines[MENU_RESET];
+        assert_eq!(click(&mut v, reset.x + 40.0, reset.y + 10.0, none), Action::Set { key: "interface.columns", value: Config::default().interface.columns });
+        assert!(v.shown[2]);
+
+        // A press elsewhere only closes it: the row under it is not selected.
+        let row = v.row_rect(0);
+        click(&mut v, row.x + 20.0, row.y + 10.0, none);
+        assert!(v.menu_layout().is_none() && v.selected().is_empty());
+
+        // What the settings say is what shows, and Escape closes the menu too.
+        let mut config = Config::default();
+        config.interface.columns = "name, added ,nonsense".into();
+        v.set_config(config);
+        assert_eq!(v.shown.iter().filter(|s| **s).count(), 2);
+        v.mouse_down(h.x + 300.0, h.y + 10.0, MouseButton::Right, none, false);
+        assert_eq!(v.key(Key::Escape, none), Action::Redraw);
+        assert!(v.menu_layout().is_none());
     }
 
     #[test]

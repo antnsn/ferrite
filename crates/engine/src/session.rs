@@ -92,6 +92,16 @@ pub struct TorrentStatus {
     pub up_limit: u64,
     /// Seeding stopped because a share limit was reached.
     pub limit_reached: bool,
+    /// When it was added and when its download finished, in Unix seconds;
+    /// 0 when that is not known.
+    pub added_on: u64,
+    pub completed_on: u64,
+    /// When payload last went either way, this session; 0 if it has not.
+    pub last_activity: u64,
+    /// Seconds spent seeding, across restarts.
+    pub seed_secs: u64,
+    /// The first tracker's URL; empty without one.
+    pub tracker: String,
 }
 
 /// One file of a torrent.
@@ -116,6 +126,20 @@ pub struct AddOptions {
     /// Trust that the data in the save directory is complete instead of
     /// hashing it first.
     pub skip_check: bool,
+}
+
+/// When a torrent being started was added and finished (Unix seconds, 0 =
+/// unknown), and whether it is new rather than restored.
+struct Born {
+    added: u64,
+    completed: u64,
+    fresh: bool,
+}
+
+/// When a file was last written, in Unix seconds; 0 if that cannot be told.
+fn written(path: &std::path::Path) -> u64 {
+    let at = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    at.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs())
 }
 
 #[derive(Clone)]
@@ -259,9 +283,14 @@ impl Session {
             match ext {
                 "torrent" => {
                     let Ok(meta) = Metainfo::from_bytes(&bytes) else { continue };
-                    let resume = std::fs::read(path.with_extension("resume"))
+                    let mut resume = std::fs::read(path.with_extension("resume"))
                         .ok()
                         .and_then(|b| Resume::decode(&b));
+                    // Saved before this was recorded: the copy of the
+                    // .torrent was written when it was added.
+                    if let Some(r) = resume.as_mut().filter(|r| r.added == 0) {
+                        r.added = written(&path);
+                    }
                     let _ = self.add(meta, None, resume, Vec::new());
                 }
                 "magnet" => {
@@ -269,7 +298,8 @@ impl Session {
                     let Some(r) = Resume::decode(&bytes) else { continue };
                     let uri = r.have.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
                     let Ok(magnet) = Magnet::parse(&uri) else { continue };
-                    let _ = self.add_magnet_job(magnet, r.save_dir, r.paused);
+                    let added = if r.added == 0 { written(&path) } else { r.added };
+                    let _ = self.add_magnet_job(magnet, r.save_dir, r.paused, added);
                 }
                 _ => {}
             }
@@ -403,17 +433,26 @@ impl Session {
         let paused = self.settings().start_paused;
         let save_dir = save_dir.unwrap_or_else(|| self.download_dir());
         let hash = magnet.info_hash;
+        let added = torrent::unix_now();
         if let Some(dir) = &self.inner.ctx.state_dir {
-            let record =
-                Resume { save_dir: save_dir.clone(), paused, have: Some(uri.trim().as_bytes().to_vec()), uploaded: 0, seed_secs: 0, skip: Vec::new() };
+            let record = Resume {
+                save_dir: save_dir.clone(),
+                paused,
+                have: Some(uri.trim().as_bytes().to_vec()),
+                uploaded: 0,
+                seed_secs: 0,
+                skip: Vec::new(),
+                added,
+                completed: 0,
+            };
             std::fs::write(dir.join(format!("{}.magnet", hex(&hash))), record.encode())?;
         }
-        self.add_magnet_job(magnet, save_dir, paused)
+        self.add_magnet_job(magnet, save_dir, paused, added)
     }
 
-    fn add_magnet_job(&self, magnet: Magnet, save_dir: PathBuf, paused: bool) -> Result<InfoHash, Error> {
+    fn add_magnet_job(&self, magnet: Magnet, save_dir: PathBuf, paused: bool, added: u64) -> Result<InfoHash, Error> {
         let hash = magnet.info_hash;
-        let job = Arc::new(MagnetJob::new(magnet, save_dir, paused));
+        let job = Arc::new(MagnetJob::new(magnet, save_dir, paused, added));
         {
             let mut torrents = self.inner.torrents.lock().unwrap();
             if torrents.iter().any(|e| e.hash() == &hash) {
@@ -456,7 +495,7 @@ impl Session {
             }
             let _ = std::fs::remove_file(base.with_extension("magnet"));
         }
-        let t = self.spawn_torrent(meta, job.save_dir.clone(), None, control == Control::Pause, 0, &[], peers);
+        let t = self.spawn_torrent(meta, job.save_dir.clone(), None, control == Control::Pause, 0, &[], peers, Born { added: job.added, completed: 0, fresh: true });
         // A queued magnet stays queued as a torrent.
         if control == Control::Queued {
             t.control.send_replace(Control::Queued);
@@ -473,8 +512,12 @@ impl Session {
         uploaded: u64,
         skip: &[bool],
         peers: Vec<SocketAddr>,
+        born: Born,
     ) -> Arc<Torrent> {
-        let (t, need_check) = Torrent::new(meta, save_dir, have, paused, uploaded);
+        let (mut t, need_check) = Torrent::new(meta, save_dir, have, paused, uploaded);
+        t.added = born.added.into();
+        t.completed_at = born.completed.into();
+        t.fresh = born.fresh;
         if skip.contains(&true) {
             let done = {
                 let mut st = t.state.lock().unwrap();
@@ -506,7 +549,8 @@ impl Session {
         if let (Some((bytes, _)), Some(dir)) = (&fresh, &self.inner.ctx.state_dir) {
             std::fs::write(dir.join(format!("{}.torrent", hex(&hash))), bytes)?;
         }
-        let (save_dir, paused, have, uploaded, seed_secs, skip) = match (fresh, resume) {
+        let new = Born { added: torrent::unix_now(), completed: 0, fresh: true };
+        let (save_dir, paused, have, uploaded, seed_secs, skip, born) = match (fresh, resume) {
             (Some((_, o)), _) => (
                 o.save_dir.unwrap_or_else(|| self.download_dir()),
                 o.paused.unwrap_or_else(|| self.settings().start_paused),
@@ -514,15 +558,16 @@ impl Session {
                 0,
                 0,
                 o.skip,
+                new,
             ),
             (None, Some(r)) => {
                 let have = r.have.and_then(|b| Bitfield::from_bytes(&b, meta.piece_count()));
                 let skip = (0..meta.files.len()).map(|i| r.skip.contains(&i)).collect();
-                (r.save_dir, r.paused, have, r.uploaded, r.seed_secs, skip)
+                (r.save_dir, r.paused, have, r.uploaded, r.seed_secs, skip, Born { added: r.added, completed: r.completed, fresh: false })
             }
-            (None, None) => (self.download_dir(), false, None, 0, 0, Vec::new()),
+            (None, None) => (self.download_dir(), false, None, 0, 0, Vec::new(), new),
         };
-        let t = self.spawn_torrent(meta, save_dir, have, paused, uploaded, &skip, peers);
+        let t = self.spawn_torrent(meta, save_dir, have, paused, uploaded, &skip, peers, born);
         t.seed_secs.store(seed_secs, Ordering::Relaxed);
         torrents.push(Entry::Torrent(t));
         drop(torrents);
@@ -707,7 +752,9 @@ impl Session {
         old.control.send_replace(Control::Stop);
         let skip = old.state.lock().unwrap().skip.clone();
         let uploaded = old.uploaded.load(Ordering::Relaxed);
-        let t = self.spawn_torrent(old.meta.clone(), save_dir, have, control == Control::Pause, uploaded, &skip, Vec::new());
+        let born = Born { added: old.added.load(Ordering::Relaxed), completed: old.completed_at.load(Ordering::Relaxed), fresh: false };
+        let t = self.spawn_torrent(old.meta.clone(), save_dir, have, control == Control::Pause, uploaded, &skip, Vec::new(), born);
+        t.active_at.store(old.active_at.load(Ordering::Relaxed), Ordering::Relaxed);
         if control == Control::Queued {
             t.control.send_replace(Control::Queued);
         }
@@ -921,6 +968,11 @@ fn magnet_status(m: &MagnetJob) -> TorrentStatus {
         down_limit: 0,
         up_limit: 0,
         limit_reached: false,
+        added_on: m.added,
+        completed_on: 0,
+        last_activity: 0,
+        seed_secs: 0,
+        tracker: m.magnet.trackers.first().cloned().unwrap_or_default(),
     }
 }
 
@@ -972,6 +1024,11 @@ fn torrent_status(t: &Torrent) -> TorrentStatus {
         down_limit: t.down_limit.rate(),
         up_limit: t.up_limit.rate(),
         limit_reached: t.limit_reached.load(Ordering::Relaxed),
+        added_on: t.added.load(Ordering::Relaxed),
+        completed_on: t.completed_at.load(Ordering::Relaxed),
+        last_activity: t.active_at.load(Ordering::Relaxed),
+        seed_secs: t.seed_secs.load(Ordering::Relaxed),
+        tracker: t.meta.trackers.first().cloned().unwrap_or_default(),
     }
 }
 

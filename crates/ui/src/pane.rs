@@ -604,7 +604,7 @@ fn percent(progress: f32) -> String {
 }
 
 /// A moment as seconds since 1970, told as how long ago or how far off it is.
-fn when(unix: Option<u64>) -> String {
+pub(crate) fn when(unix: Option<u64>) -> String {
     let Some(unix) = unix else { return String::new() };
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO).as_secs();
     let span = |secs: u64| match secs {

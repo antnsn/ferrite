@@ -198,16 +198,19 @@ pub(crate) struct MagnetJob {
     pub save_dir: PathBuf,
     pub control: watch::Sender<Control>,
     pub state: Mutex<MagnetState>,
+    /// When the link was added, in Unix seconds.
+    pub added: u64,
 }
 
 impl MagnetJob {
-    pub fn new(magnet: Magnet, save_dir: PathBuf, paused: bool) -> Self {
+    pub fn new(magnet: Magnet, save_dir: PathBuf, paused: bool, added: u64) -> Self {
         let state = MagnetState { candidates: VecDeque::new(), known: HashSet::new(), active: 0, error: None };
         let job = MagnetJob {
             magnet,
             save_dir,
             control: watch::Sender::new(if paused { Control::Pause } else { Control::Run }),
             state: Mutex::new(state),
+            added,
         };
         job.add_candidates(job.magnet.peers.clone());
         job

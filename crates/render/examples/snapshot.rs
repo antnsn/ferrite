@@ -54,6 +54,11 @@ fn sample() -> Vec<TorrentStatus> {
             down_limit: 0,
             up_limit: 0,
             limit_reached: false,
+            added_on: 1_798_000_000 - i as u64 * 191_000,
+            completed_on: if progress >= 1.0 { 1_798_030_000 - i as u64 * 150_000 } else { 0 },
+            last_activity: 0,
+            seed_secs: if state == TorrentState::Seeding { 86_400 * (i as u64 + 1) + 4_000 } else { 0 },
+            tracker: ["https://torrent.ubuntu.com/announce", "udp://tracker.opentrackr.org:1337/announce", "https://tracker.debian.net/announce"][i % 3].into(),
         })
         .collect()
 }
@@ -255,6 +260,22 @@ fn main() {
         view.key(Key::Home, Modifiers::default());
         let path = out.join("ferrite-edit-long-home.png");
         canvas.snapshot(&view.scene(), scale, &path).expect("snapshot failed");
+    }
+
+    // More columns, and the menu on the header that chooses them.
+    {
+        let mut view = View::new(Theme::dark());
+        view.resize(w, h);
+        view.set_data(sample(), Some(312), 13003);
+        label(&mut view);
+        let mut config = ferrite_config::Config::default();
+        config.interface.columns = "name,size,progress,status,down,up,ratio,added,completed,tracker,seeding".into();
+        view.set_config(config);
+        view.mouse_down(900.0, 62.0, MouseButton::Right, Modifiers::default(), false);
+        view.mouse_move(940.0, 62.0 + 6.0 + 13.0 * 28.0 + 10.0);
+        let path = out.join("ferrite-columns.png");
+        canvas.snapshot(&view.scene(), scale, &path).expect("snapshot failed");
+        println!("{}", path.display());
     }
 
     // The settings page: one shot per section, alternating themes.

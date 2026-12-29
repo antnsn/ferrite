@@ -210,8 +210,8 @@ fn torrent_json(ctrl: &Controller, t: &TorrentStatus, position: usize, now: u64)
         "inactive_seeding_time_limit": -2,
         // Not tracked; "just now" keeps inactivity limits from ever firing.
         "last_activity": now,
-        "added_on": 0,
-        "completion_on": 0,
+        "added_on": t.added_on,
+        "completion_on": t.completed_on,
         "dlspeed": t.down_rate,
         "upspeed": t.up_rate,
         "downloaded": t.downloaded,
@@ -223,7 +223,7 @@ fn torrent_json(ctrl: &Controller, t: &TorrentStatus, position: usize, now: u64)
         "priority": position + 1,
         "force_start": false,
         "auto_tmm": false,
-        "tracker": "",
+        "tracker": t.tracker,
     })
 }
 

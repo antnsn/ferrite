@@ -659,7 +659,17 @@ fn torrent_json(ctrl: &Controller, t: &TorrentStatus) -> Value {
         "seeds": t.seeds,
         "eta_seconds": t.eta.map(|d| d.as_secs()),
         "save_path": save_path,
+        "added_on": unix(t.added_on),
+        "completed_on": unix(t.completed_on),
+        "last_activity": unix(t.last_activity),
+        "seeding_seconds": t.seed_secs,
+        "tracker": t.tracker,
     })
+}
+
+/// A Unix time, or null when it is not known.
+fn unix(at: u64) -> Value {
+    if at == 0 { Value::Null } else { json!(at) }
 }
 
 fn kind_name(kind: Kind) -> &'static str {

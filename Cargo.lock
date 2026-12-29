@@ -482,6 +482,7 @@ name = "ferrite-render"
 version = "0.2.3"
 dependencies = [
  "bytemuck",
+ "ferrite-config",
  "ferrite-engine",
  "ferrite-ui",
  "glyphon",
@@ -506,6 +507,7 @@ dependencies = [
 name = "ferrite-ui"
 version = "0.2.3"
 dependencies = [
+ "chrono",
  "ferrite-config",
  "ferrite-engine",
  "serde_json",

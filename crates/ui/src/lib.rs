@@ -50,6 +50,36 @@ pub fn format_eta(eta: Option<Duration>) -> String {
     }
 }
 
+/// A length of time, in its two largest units.
+pub fn format_span(secs: u64) -> String {
+    match secs {
+        0 => String::new(),
+        1..60 => format!("{secs}s"),
+        60..3600 => format!("{}m", secs / 60),
+        3600..86400 => format!("{}h {}m", secs / 3600, secs % 3600 / 60),
+        _ => format!("{}d {}h", secs / 86400, secs % 86400 / 3600),
+    }
+}
+
+/// A moment, as the date and time it was here; nothing for 0, "not known".
+pub fn format_date(unix: u64) -> String {
+    use chrono::TimeZone;
+    match chrono::Local.timestamp_opt(unix as i64, 0).single() {
+        Some(at) if unix > 0 => at.format("%Y-%m-%d %H:%M").to_string(),
+        _ => String::new(),
+    }
+}
+
+/// The host of a tracker's URL.
+pub fn tracker_host(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let host = rest.split(['/', '?']).next().unwrap_or(rest);
+    match host.rsplit_once(':') {
+        Some((name, port)) if !name.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => host,
+    }
+}
+
 pub fn format_state(t: &TorrentStatus) -> String {
     match t.state {
         TorrentState::Metadata => "Fetching metadata".into(),
@@ -112,5 +142,11 @@ mod tests {
         assert_eq!(format_eta(Some(Duration::from_secs(59))), "59s");
         assert_eq!(format_eta(Some(Duration::from_secs(3725))), "1h 2m");
         assert_eq!(format_eta(None), "");
+        assert_eq!((format_span(0), format_span(59), format_span(3725), format_span(200_000)), ("".into(), "59s".into(), "1h 2m".into(), "2d 7h".into()));
+        assert_eq!(format_date(0), "");
+        assert_eq!(format_date(1_800_000_000).len(), 16);
+        assert_eq!(tracker_host("udp://tracker.example.org:1337/announce"), "tracker.example.org");
+        assert_eq!(tracker_host("https://t.example/a/announce?x=1"), "t.example");
+        assert_eq!(tracker_host(""), "");
     }
 }

@@ -186,9 +186,18 @@ A torrent looks like this:
   "peers": 1,
   "seeds": 1,
   "eta_seconds": 25,
-  "save_path": "/downloads"
+  "save_path": "/downloads",
+  "added_on": 1798000000,
+  "completed_on": null,
+  "last_activity": 1798000410,
+  "seeding_seconds": 0,
+  "tracker": "https://torrent.ubuntu.com/announce"
 }
 ```
+
+`added_on`, `completed_on` and `last_activity` are Unix times in seconds,
+`null` when not known: a torrent that has not finished, or one that has moved
+no data since Ferrite started. `tracker` is the first of its trackers.
 
 `state` is one of `fetching_metadata`, `checking`, `downloading`, `seeding`,
 `queued`, `paused`, `moving`, `error`. Sizes and progress count only the

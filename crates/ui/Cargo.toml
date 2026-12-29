@@ -9,3 +9,4 @@ license.workspace = true
 ferrite-engine.workspace = true
 ferrite-config.workspace = true
 serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }

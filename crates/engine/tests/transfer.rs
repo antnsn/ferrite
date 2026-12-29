@@ -57,12 +57,28 @@ async fn single_file_transfer_and_resume() {
     assert_eq!(st.completed, data.len() as u64);
     assert!(seeder.status(&hash).unwrap().uploaded >= data.len() as u64);
 
+    // When it was added and when it finished are known, the latter within a
+    // second of the last piece; complete data found on adding counts too.
+    let mut times = (0, 0, 0);
+    for _ in 0..40 {
+        let (l, s) = (leecher.status(&hash).unwrap(), seeder.status(&hash).unwrap());
+        times = (l.added_on, l.completed_on, s.completed_on);
+        if times.1 > 0 && times.2 > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(times.0 > 0 && times.1 >= times.0 && times.2 > 0, "{times:?}");
+    assert!(leecher.status(&hash).unwrap().last_activity >= times.0);
+
     // A new session over the same state dir restores the torrent as complete.
     leecher.shutdown();
     tokio::time::sleep(Duration::from_millis(200)).await;
     let restored = Session::new(config(leech_dir.path(), Some(state_dir.path())), rt).unwrap();
     wait_for(&restored, &hash, TorrentState::Seeding).await;
     assert_eq!(restored.torrents().len(), 1);
+    let again = restored.status(&hash).unwrap();
+    assert_eq!((again.added_on, again.completed_on), (times.0, times.1), "both dates survive a restart");
 
     restored.remove(&hash, true).unwrap();
     tokio::time::sleep(Duration::from_millis(900)).await;

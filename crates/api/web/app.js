@@ -61,6 +61,7 @@ const ICONS = {
   alert: '<circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.5M8 11h.01"/>',
   folder: '<path d="M2.5 12.5v-9h4l1.5 1.5h5.5v7.5z"/>',
   fold: '<path d="M4 6l4 4 4-4"/>',
+  columns: '<path d="M2.5 3.5h11v9h-11zM6.2 3.5v9M9.8 3.5v9"/>',
   unfold: '<path d="M4 10l4-4 4 4"/>',
 };
 function icon(name) {
@@ -144,20 +145,95 @@ function showLogin() {
 
 // ---------- main view ----------
 
+// A moment as the date and time it was here, as in the desktop app.
+function stamp(at) {
+  if (!at) return '';
+  const d = new Date(at * 1000), p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+// A length of time, in its two largest units.
+function span(s) {
+  if (!s) return '';
+  const d = Math.floor(s / 86400), hh = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
+  return d ? `${d}d ${hh}h` : hh ? `${hh}h ${m}m` : m ? `${m}m` : `${s}s`;
+}
+const ago = (at) => (at ? span(Math.max(1, Math.floor(Date.now() / 1000) - at)) + ' ago' : '');
+const host = (url) => ((url || '').split('://')[1] || url || '').split(/[/?]/)[0].replace(/:\d+$/, '');
+const left = (t) => Math.max(0, t.size_bytes - t.completed_bytes);
+
+// Every column there is. `get` is what it sorts by, `text` what a cell
+// says, `on` whether it shows until the user chooses otherwise.
 const COLUMNS = [
-  { key: 'queue', label: '#', cls: 'c-queue r', get: (t) => t.queue },
-  { key: 'name', label: 'Name', cls: 'c-name', get: (t) => t.name.toLowerCase() },
-  { key: 'category', label: 'Category', cls: 'c-cat', get: (t) => t.category.toLowerCase() },
-  { key: 'tags', label: 'Tags', cls: 'c-tags', get: (t) => t.tags.join(', ').toLowerCase() },
-  { key: 'size', label: 'Size', cls: 'c-size r', get: (t) => t.size_bytes },
-  { key: 'progress', label: 'Progress', cls: 'c-progress', get: (t) => t.progress },
-  { key: 'status', label: 'Status', cls: 'c-status', get: (t) => statusOf(t)[1] },
-  { key: 'down', label: 'Down', cls: 'c-down r', get: (t) => t.download_rate },
-  { key: 'up', label: 'Up', cls: 'c-up r', get: (t) => t.upload_rate },
-  { key: 'peers', label: 'Peers', cls: 'c-peers r', get: (t) => t.peers },
-  { key: 'eta', label: 'ETA', cls: 'c-eta r', get: (t) => (t.eta_seconds == null ? Infinity : t.eta_seconds) },
-  { key: 'ratio', label: 'Ratio', cls: 'c-ratio r', get: (t) => (t.size_bytes ? t.uploaded_bytes / t.size_bytes : 0) },
+  { key: 'queue', label: '#', menu: 'Place in the queue', cls: 'c-queue r', td: 'dim num', on: true, get: (t) => t.queue, text: (t) => String(t.queue) },
+  { key: 'name', label: 'Name', cls: 'c-name', td: 'name', on: true, get: (t) => t.name.toLowerCase(), text: (t) => t.name },
+  { key: 'category', label: 'Category', cls: 'c-cat', td: 'dim', on: true, get: (t) => t.category.toLowerCase(), text: (t) => t.category },
+  { key: 'tags', label: 'Tags', cls: 'c-tags', td: 'dim', on: true, get: (t) => t.tags.join(', ').toLowerCase(), text: (t) => t.tags.join(', ') },
+  { key: 'size', label: 'Size', cls: 'c-size r', td: 'num', on: true, get: (t) => t.size_bytes, text: (t) => (t.size_bytes ? bytes(t.size_bytes) : '') },
+  { key: 'progress', label: 'Progress', cls: 'c-progress', on: true, get: (t) => t.progress },
+  { key: 'status', label: 'Status', cls: 'c-status', on: true, get: (t) => statusOf(t)[1] },
+  { key: 'down', label: 'Down', cls: 'c-down r', td: 'num', on: true, get: (t) => t.download_rate, text: (t) => rate(t.download_rate) },
+  { key: 'up', label: 'Up', cls: 'c-up r', td: 'num', on: true, get: (t) => t.upload_rate, text: (t) => rate(t.upload_rate) },
+  { key: 'peers', label: 'Peers', cls: 'c-peers r', td: 'num', on: true, get: (t) => t.peers, text: (t) => (t.peers ? `${t.peers} (${t.seeds})` : '') },
+  { key: 'eta', label: 'ETA', cls: 'c-eta r', td: 'num', on: true, get: (t) => (t.eta_seconds == null ? Infinity : t.eta_seconds), text: (t) => eta(t.eta_seconds) },
+  { key: 'ratio', label: 'Ratio', cls: 'c-ratio r', td: 'num dim', on: true, get: (t) => (t.size_bytes ? t.uploaded_bytes / t.size_bytes : 0), text: (t) => ratio(t) },
+  { key: 'added', label: 'Added on', cls: 'c-more', td: 'num dim', get: (t) => t.added_on || 0, text: (t) => stamp(t.added_on) },
+  { key: 'completed', label: 'Completed on', cls: 'c-more', td: 'num dim', get: (t) => t.completed_on || 0, text: (t) => stamp(t.completed_on) },
+  { key: 'tracker', label: 'Tracker', cls: 'c-more c-clip', td: 'dim', get: (t) => host(t.tracker), text: (t) => host(t.tracker) },
+  { key: 'uploaded', label: 'Uploaded', cls: 'c-more r', td: 'num dim', get: (t) => t.uploaded_bytes, text: (t) => (t.uploaded_bytes ? bytes(t.uploaded_bytes) : '') },
+  { key: 'remaining', label: 'Remaining', cls: 'c-more r', td: 'num dim', get: left, text: (t) => (left(t) ? bytes(left(t)) : '') },
+  { key: 'seeding', label: 'Seeding time', cls: 'c-more r', td: 'num dim', get: (t) => t.seeding_seconds || 0, text: (t) => span(t.seeding_seconds) },
+  { key: 'down_limit', label: 'Down limit', cls: 'c-more r', td: 'num dim', get: (t) => t.download_limit, text: (t) => rate(t.download_limit * 1024) },
+  { key: 'up_limit', label: 'Up limit', cls: 'c-more r', td: 'num dim', get: (t) => t.upload_limit, text: (t) => rate(t.upload_limit * 1024) },
+  { key: 'activity', label: 'Last activity', cls: 'c-more r', td: 'num dim', get: (t) => t.last_activity || 0, text: (t) => ago(t.last_activity) },
+  { key: 'save_path', label: 'Save path', cls: 'c-more c-clip', td: 'dim', get: (t) => t.save_path.toLowerCase(), text: (t) => t.save_path },
+  { key: 'hash', label: 'Info hash', cls: 'c-more c-clip', td: 'num dim', get: (t) => t.hash, text: (t) => t.hash },
 ];
+// Which of them show is each browser's own choice: screens differ.
+const USUAL = COLUMNS.filter((c) => c.on).map((c) => c.key);
+function loadColumns() {
+  try {
+    const keys = JSON.parse(localStorage.getItem('ferrite.columns'));
+    if (Array.isArray(keys)) return keys.filter((k) => COLUMNS.some((c) => c.key === k));
+  } catch { /* nothing stored, or private mode */ }
+  return [...USUAL];
+}
+state.columns = loadColumns();
+const shown = () => COLUMNS.filter((c) => c.key === 'name' || state.columns.includes(c.key));
+function setColumns(keys) {
+  state.columns = keys;
+  try { localStorage.setItem('ferrite.columns', JSON.stringify(keys)); } catch { /* private mode */ }
+  // Sorting by a column that is gone could not be undone.
+  if (!shown().some((c) => c.key === state.sort.key)) state.sort = { key: 'queue', dir: 1 };
+  for (const row of state.rows.values()) row.tr.remove();
+  state.rows.clear();
+  render();
+}
+
+// The menu that chooses the columns: a right-click on the header, or the
+// button at its end where there is no right button to click.
+let closeColumns = () => {};
+function showColumns(x, y) {
+  closeColumns();
+  const box = (c) => h('input', { type: 'checkbox', checked: state.columns.includes(c.key),
+    onchange: (e) => setColumns(COLUMNS.map((k) => k.key).filter((k) => (k === c.key ? e.target.checked : state.columns.includes(k)))) });
+  const menu = h('div', { class: 'menu', role: 'group', 'aria-label': 'Columns' },
+    COLUMNS.filter((c) => c.key !== 'name').map((c) => h('label', {}, box(c), c.menu || c.label)),
+    h('button', { class: 'btn ghost', type: 'button', onclick: () => { closeColumns(); setColumns([...USUAL]); } }, 'Reset to the usual ones'));
+  document.body.append(menu);
+  menu.style.left = Math.max(8, Math.min(x, window.innerWidth - menu.offsetWidth - 8)) + 'px';
+  menu.style.top = Math.max(8, Math.min(y, window.innerHeight - menu.offsetHeight - 8)) + 'px';
+  const away = (e) => { if (!menu.contains(e.target)) closeColumns(); };
+  const key = (e) => { if (e.key === 'Escape') closeColumns(); };
+  closeColumns = () => {
+    menu.remove();
+    document.removeEventListener('pointerdown', away, true);
+    document.removeEventListener('keydown', key);
+    closeColumns = () => {};
+  };
+  document.addEventListener('pointerdown', away, true);
+  document.addEventListener('keydown', key);
+}
+
 // The same status filters as the desktop app's sidebar, plus the queue.
 const FILTERS = [
   ['all', 'All', () => true, 'list'],
@@ -185,7 +261,7 @@ function showMain() {
     filters: h('div', { class: 'filters' }),
     side: h('nav', { class: 'side', 'aria-label': 'Filters' }),
     pane: makePane(),
-    head: h('tr'),
+    head: h('tr', { oncontextmenu: (e) => { e.preventDefault(); showColumns(e.clientX, e.clientY); } }),
     body: h('tbody'),
     empty: h('div', { class: 'empty' }),
     foot: h('footer'),
@@ -303,11 +379,19 @@ function render() {
 
   renderPane();
 
-  ui.head.replaceChildren(...COLUMNS.map((c) =>
-    h('th', { class: c.cls, onclick: () => {
-      state.sort = { key: c.key, dir: state.sort.key === c.key ? -state.sort.dir : 1 };
-      render();
-    } }, c.label, state.sort.key === c.key ? h('span', { class: 'arrow' }, state.sort.dir > 0 ? '▲' : '▼') : null)));
+  // Built again only when it would differ: a header replaced under the
+  // pointer loses its click.
+  const headKey = JSON.stringify([state.sort, state.columns]);
+  if (headKey !== ui.headKey) {
+    ui.headKey = headKey;
+    ui.head.replaceChildren(...shown().map((c) =>
+      h('th', { class: c.cls, onclick: () => {
+        state.sort = { key: c.key, dir: state.sort.key === c.key ? -state.sort.dir : 1 };
+        render();
+      } }, c.label, state.sort.key === c.key ? h('span', { class: 'arrow' }, state.sort.dir > 0 ? '▲' : '▼') : null)),
+      h('th', { class: 'c-pick' }, h('button', { type: 'button', title: 'Choose columns', 'aria-label': 'Choose columns',
+        onclick: (e) => { e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); showColumns(r.right, r.bottom + 4); } }, icon('columns'))));
+  }
 
   const list = visible();
   const keep = new Set(list.map((t) => t.hash));
@@ -504,41 +588,45 @@ async function renderPane() {
 }
 
 function makeRow(hash) {
-  const cell = (cls) => h('td', { class: cls });
-  const fill = h('i'), pct = h('span', { class: 'pct num' });
-  const st = h('span', { class: 'st' });
-  const row = {
-    hash, fill, pct, st,
-    queue: cell('c-queue r dim num'), name: cell('c-name name'), category: cell('c-cat dim'), tags: cell('c-tags dim'), size: cell('c-size r num'),
-    bar: h('div', { class: 'bar' }, fill), down: cell('c-down r num'), up: cell('c-up r num'),
-    peers: cell('c-peers r num'), eta: cell('c-eta r num'), ratio: cell('c-ratio r num dim'),
-  };
-  row.tr = h('tr', { onclick: (e) => select(hash, e), ondblclick: () => { select(hash); showDetails(); } },
-    row.queue, row.name, row.category, row.tags, row.size, h('td', { class: 'c-progress' }, h('div', { class: 'prog' }, row.bar, pct)), h('td', { class: 'c-status' }, st),
-    row.down, row.up, row.peers, row.eta, row.ratio);
+  const row = { hash, cells: [] };
+  const tds = shown().map((c) => {
+    if (c.key === 'progress') {
+      row.fill = h('i');
+      row.pct = h('span', { class: 'pct num' });
+      row.bar = h('div', { class: 'bar' }, row.fill);
+      return h('td', { class: c.cls }, h('div', { class: 'prog' }, row.bar, row.pct));
+    }
+    if (c.key === 'status') {
+      row.st = h('span', { class: 'st' });
+      return h('td', { class: c.cls }, row.st);
+    }
+    const td = h('td', { class: c.cls + ' ' + (c.td || '') });
+    row.cells.push([td, c]);
+    return td;
+  });
+  row.tr = h('tr', { onclick: (e) => select(hash, e), ondblclick: () => { select(hash); showDetails(); } }, tds, h('td', { class: 'c-pick' }));
   return row;
 }
 
 function updateRow(row, t) {
   const set = (el, text) => { if (el.textContent !== text) el.textContent = text; };
   const [cls, label] = statusOf(t);
-  set(row.queue, String(t.queue));
-  set(row.name, t.name);
-  row.name.title = t.name;
-  set(row.category, t.category);
-  set(row.tags, t.tags.join(', '));
-  set(row.size, t.size_bytes ? bytes(t.size_bytes) : '');
-  row.fill.style.width = (t.progress * 100).toFixed(1) + '%';
-  set(row.pct, (Math.floor(t.progress * 1000) / 10).toFixed(1) + '%');
-  row.bar.className = 'bar s-' + cls;
-  row.st.className = 'st s-' + cls;
-  set(row.st, label);
-  row.st.title = label;
-  set(row.down, rate(t.download_rate));
-  set(row.up, rate(t.upload_rate));
-  set(row.peers, t.peers ? `${t.peers} (${t.seeds})` : '');
-  set(row.eta, eta(t.eta_seconds));
-  set(row.ratio, ratio(t));
+  for (const [td, c] of row.cells) {
+    const text = c.text(t);
+    set(td, text);
+    // Whatever may be cut short can be read in full by pointing at it.
+    if (c.key === 'name' || c.cls.includes('c-clip')) td.title = text;
+  }
+  if (row.fill) {
+    row.fill.style.width = (t.progress * 100).toFixed(1) + '%';
+    set(row.pct, (Math.floor(t.progress * 1000) / 10).toFixed(1) + '%');
+    row.bar.className = 'bar s-' + cls;
+  }
+  if (row.st) {
+    row.st.className = 'st s-' + cls;
+    set(row.st, label);
+    row.st.title = label;
+  }
   row.tr.classList.toggle('sel', state.selected.has(t.hash));
 }
 

@@ -508,6 +508,19 @@ pub(crate) struct Torrent {
     pub limit_reached: AtomicBool,
     /// Its files are being moved; a replacement takes over when that ends.
     pub moving: AtomicBool,
+    /// When it was added and when its download finished, in Unix seconds;
+    /// 0 when that is not known.
+    pub added: AtomicU64,
+    pub completed_at: AtomicU64,
+    /// When payload last went either way, this session.
+    pub active_at: AtomicU64,
+    /// Newly added, not restored: complete data found by the first check
+    /// counts as finishing now.
+    pub fresh: bool,
+}
+
+pub(crate) fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 /// What we persist per torrent besides the `.torrent` itself.
@@ -522,6 +535,9 @@ pub(crate) struct Resume {
     pub seed_secs: u64,
     /// Indices of files excluded from the download.
     pub skip: Vec<usize>,
+    /// When it was added and when it finished, in Unix seconds; 0 = unknown.
+    pub added: u64,
+    pub completed: u64,
 }
 
 impl Resume {
@@ -538,6 +554,8 @@ impl Resume {
                 .and_then(Value::as_list)
                 .map(|l| l.iter().filter_map(|v| usize::try_from(v.as_int()?).ok()).collect())
                 .unwrap_or_default(),
+            added: v.get(b"added").and_then(Value::as_int).map_or(0, |n| n.max(0) as u64),
+            completed: v.get(b"completed").and_then(Value::as_int).map_or(0, |n| n.max(0) as u64),
         })
     }
 }
@@ -578,6 +596,10 @@ impl Torrent {
             up_limit: Limiter::new(),
             limit_reached: AtomicBool::new(false),
             moving: AtomicBool::new(false),
+            added: AtomicU64::new(0),
+            completed_at: AtomicU64::new(0),
+            active_at: AtomicU64::new(0),
+            fresh: false,
         };
         (t, need_check)
     }
@@ -616,6 +638,12 @@ impl Torrent {
         d.insert(b"paused".to_vec(), Value::Int(paused as i64));
         d.insert(b"uploaded".to_vec(), Value::Int(self.uploaded.load(Ordering::Relaxed) as i64));
         d.insert(b"seed_time".to_vec(), Value::Int(self.seed_secs.load(Ordering::Relaxed) as i64));
+        for (key, at) in [(&b"added"[..], &self.added), (b"completed", &self.completed_at)] {
+            let at = at.load(Ordering::Relaxed);
+            if at > 0 {
+                d.insert(key.to_vec(), Value::Int(at as i64));
+            }
+        }
         let path = dir.join(format!("{}.resume", hex(&self.meta.info_hash)));
         let tmp = path.with_extension("resume.tmp");
         if std::fs::write(&tmp, ferrite_bencode::encode(&Value::Dict(d))).is_ok() {
@@ -690,6 +718,11 @@ pub(crate) async fn run(t: Arc<Torrent>, ctx: Arc<Ctx>, need_check: bool) {
     };
     if complete {
         t.complete.send_replace(true);
+        // Complete from the start: that is when it finished, unless it is a
+        // restored torrent that never recorded when.
+        if (t.fresh || need_check) && t.completed_at.load(Ordering::Relaxed) == 0 {
+            t.completed_at.store(unix_now(), Ordering::Relaxed);
+        }
     }
     let mut was_complete = complete;
     {
@@ -733,6 +766,9 @@ pub(crate) async fn run(t: Arc<Torrent>, ctx: Arc<Ctx>, need_check: bool) {
             let smooth = |old: u64, delta: u64| (old * 7 + delta * 3) / 10;
             t.down_rate.store(smooth(t.down_rate.load(Ordering::Relaxed), down - last_down), Ordering::Relaxed);
             t.up_rate.store(smooth(t.up_rate.load(Ordering::Relaxed), up - last_up), Ordering::Relaxed);
+            if down != last_down || up != last_up {
+                t.active_at.store(unix_now(), Ordering::Relaxed);
+            }
             (last_down, last_up) = (down, up);
             let complete = *t.complete.borrow();
             // The download just finished (not: was already complete when added).
@@ -741,6 +777,10 @@ pub(crate) async fn run(t: Arc<Torrent>, ctx: Arc<Ctx>, need_check: bool) {
             }
             if complete && !was_complete {
                 was_complete = true;
+                if t.completed_at.load(Ordering::Relaxed) == 0 {
+                    t.completed_at.store(unix_now(), Ordering::Relaxed);
+                    t.save_resume(&ctx);
+                }
                 let command = ctx.live.settings.lock().unwrap().on_finished.clone();
                 if let Some(command) = command {
                     let info = crate::hooks::HookInfo::new(&t.meta, &t.save_dir);
@@ -912,6 +952,12 @@ impl Resume {
         d.insert(b"paused".to_vec(), Value::Int(self.paused as i64));
         d.insert(b"uploaded".to_vec(), Value::Int(self.uploaded as i64));
         d.insert(b"seed_time".to_vec(), Value::Int(self.seed_secs as i64));
+        if self.added > 0 {
+            d.insert(b"added".to_vec(), Value::Int(self.added as i64));
+        }
+        if self.completed > 0 {
+            d.insert(b"completed".to_vec(), Value::Int(self.completed as i64));
+        }
         if !self.skip.is_empty() {
             d.insert(b"skip".to_vec(), Value::List(self.skip.iter().map(|&i| Value::Int(i as i64)).collect()));
         }
